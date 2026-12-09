@@ -1,0 +1,6 @@
+-sname card_game_server
+
+-setcookie card_game_server_cookie
+
++K true
++A30
