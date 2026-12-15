@@ -1,14 +1,28 @@
 {application, card_game_server, [
-    {description, "An OTP application"},
+    {description, "An OTP game server"},
     {vsn, "0.1.0"},
     {registered, []},
+    %% 应用的入口模块
     {mod, {card_game_server_app, []}},
+    %% 本应用依赖的应用，先于应用启动
     {applications, [
         kernel,
-        stdlib
+        stdlib,
+        ranch,
+        cowboy
     ]},
-    {env, []},
+    %% 默认配置，可通过 sys.config 覆盖
+    {env, [
+        %% 只接受本机连接
+        {listen_ip, {127, 0, 0, 1}},
+        %% 监听 8080 端口
+        {listen_port, 8080},
+        %% 空闲超时约 60 秒
+        {websocket_idle_timeout, 60000},
+        %% 单条游戏消息最大 64 KiB
+        {websocket_max_message_size, 65536}
+    ]},
     {modules, []},
     {licenses, ["Apache-2.0"]},
     {links, []}
- ]}.
+]}.

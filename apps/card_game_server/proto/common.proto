@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package card_game;
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  MALFORMED_PACKET = 1;
+  MALFORMED_MESSAGE = 2;
+  INVALID_REQUEST_ID = 3;
+  UNKNOWN_COMMAND = 4;
+  INVALID_DIRECTION = 5;
+  UNKNOWN_MODULE = 6;
+}

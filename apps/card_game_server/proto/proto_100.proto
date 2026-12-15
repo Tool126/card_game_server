@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package card_game;
+
+import "common.proto";
+
+// 外层按命令号组织类型，游戏包正文直接编码内部消息。
+
+// 10010 心跳，登录前后均可发送。
+message Proto_10010 {
+  message Request {}
+
+  message Response {
+    int64 server_time = 1; // Unix 秒
+  }
+}
+
+// 10099 协议错误。无法信任包头时，cmd 和包头中的 RequestId 均为 0。
+message Proto_10099 {
+  message Response {
+    uint32 cmd = 1;
+    ErrorCode code = 2;
+  }
+}
