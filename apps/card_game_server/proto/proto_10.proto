@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package card_game;
+
+import "common.proto";
+
+// 1001 心跳
+message Proto_1001 {
+  message Request {}
+
+  message Response {
+    int64 server_time = 1; // Unix 秒
+  }
+}
+
+// 1002 协议错误
+message Proto_1002 {
+  message Response {
+    uint32 cmd = 1; // 客户端发来的原命令号
+    ErrorCode code = 2;
+  }
+}

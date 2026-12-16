@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%% @doc card_game_server top level supervisor.
+%% @doc 顶层监督进程。它管理 Ranch 的监听器，具体连接由 Ranch 和 Cowboy 管理
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -20,7 +20,6 @@ start_link(Config) ->
     ).
 
 init(Config) ->
-    %% 初始化网关
-    Listener = card_game_server_gateway:child_spec(Config),
-    %% one_for_one：让同级子进程可以独立重启
+    %% 返回启动说明，OTP 按说明启动监听器
+    Listener = gateway:child_spec(Config),
     {ok, {#{strategy => one_for_one}, [Listener]}}.

@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%% @doc card_game_server public API
+%% @doc 应用入口
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -9,8 +9,9 @@
 
 -export([start/2, stop/1]).
 
-%% 启动应用
+%% 启动成功时把 {ok, 顶层监督进程的 Pid} 交给 OTP
 start(_StartType, _StartArgs) ->
+    %% 检查配置
     case card_game_server_config:load() of
         {ok, Config} ->
             %% 启动顶层监督进程

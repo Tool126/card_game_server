@@ -1,0 +1,10 @@
+%% 路径使用绝对路径。开发证书脚本会生成一份可直接启动的 sys.config。
+[
+  {card_game_server, [
+    {listen_ip, {127, 0, 0, 1}},
+    {listen_port, 8443},
+    {transport, wss},
+    {tls_certfile, "/path/to/server.crt"},
+    {tls_keyfile, "/path/to/server.key"}
+  ]}
+].

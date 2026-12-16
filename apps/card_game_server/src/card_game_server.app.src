@@ -8,11 +8,13 @@
     {applications, [
         kernel,
         stdlib,
+        ssl,
         ranch,
         cowboy
     ]},
     %% 默认配置，可通过 sys.config 覆盖
     {env, [
+        {transport, ws},
         %% 只接受本机连接
         {listen_ip, {127, 0, 0, 1}},
         %% 监听 8080 端口

@@ -1,0 +1,38 @@
+-module(game_config_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+%% 使用应用清单的默认值，每个用例结束后恢复原有应用环境。
+transport_test_() ->
+    Cases = [
+        {"WS needs no certificate", [{transport, ws}],
+            fun(Result) -> ?assertMatch({ok, #{transport := ws}}, Result) end},
+        {"unsupported transport", [{transport, https}],
+            fun(Result) -> ?assertEqual({error, {invalid_config, transport, https}}, Result) end},
+        {"missing WSS certificate", [{transport, wss}],
+            fun(Result) -> ?assertEqual({error, {invalid_config, tls_certfile, missing_path}}, Result) end},
+        {"unreadable WSS certificate", [{transport, wss}, {tls_certfile, "missing/server.crt"}],
+            fun(Result) -> ?assertEqual({error, {invalid_config, tls_certfile, enoent}}, Result) end},
+        {"invalid WSS certificate", [{transport, wss}, {tls_certfile, ?FILE}],
+            fun(Result) -> ?assertEqual({error, {invalid_config, tls_certfile, invalid_pem}}, Result) end}
+    ],
+    [{Name, ?_test(check_config(Settings, Check))} || {Name, Settings, Check} <- Cases].
+
+check_config(Settings, Check) ->
+    App = card_game_server,
+    case application:load(App) of
+        ok -> ok;
+        {error, {already_loaded, App}} -> ok
+    end,
+    %% 应用环境由测试进程共享。先保存旧值，after 保证断言失败时也能恢复，避免影响下一项测试。
+    Saved = [{Key, application:get_env(App, Key)} || Key <- [transport, tls_certfile, tls_keyfile]],
+    try
+        lists:foreach(fun({Key, _}) -> application:unset_env(App, Key) end, Saved),
+        lists:foreach(fun({Key, Value}) -> application:set_env(App, Key, Value) end, Settings),
+        Check(card_game_server_config:load())
+    after
+        lists:foreach(fun
+            ({Key, undefined}) -> application:unset_env(App, Key);
+            ({Key, {ok, Value}}) -> application:set_env(App, Key, Value)
+        end, Saved)
+    end.

@@ -3,11 +3,11 @@ syntax = "proto3";
 package card_game;
 
 enum ErrorCode {
-  ERROR_CODE_UNSPECIFIED = 0;
-  MALFORMED_PACKET = 1;
-  MALFORMED_MESSAGE = 2;
-  INVALID_REQUEST_ID = 3;
-  UNKNOWN_COMMAND = 4;
-  INVALID_DIRECTION = 5;
-  UNKNOWN_MODULE = 6;
+  ERROR_CODE_UNSPECIFIED = 0; // 未指定错误
+  MALFORMED_PACKET = 1;       // 数据包格式错误
+  MALFORMED_MESSAGE = 2;      // 消息正文格式错误
+  INVALID_REQUEST_ID = 3;     // 无效的请求编号
+  UNKNOWN_COMMAND = 4;        // 未知命令
+  INVALID_DIRECTION = 5;      // 消息发送方向错误
+  UNKNOWN_MODULE = 6;         // 未知功能模块
 }

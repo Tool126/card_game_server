@@ -20,6 +20,21 @@
 
 首版交付登录、建角、角色加载、心跳、断线重连和重启恢复。背包、卡牌对局等玩法留待基础流程完成后设计。
 
+## 业务模块规范
+
+每个业务在 `apps/card_game_server/src/mod/<业务名>/` 下集中维护，按职责拆分文件。先确认数据归谁管理，再决定是否需要独立进程。以下用卡牌和排行榜举例，当前已接入的业务目录只有 [mod/network/](../apps/card_game_server/src/mod/network/)。
+
+| 文件命名 | 职责 | 例子 |
+| --- | --- | --- |
+| `<业务名>_handler.erl` | 匹配完整 Cmd 和请求 map，调用业务并返回 `{reply, ReplyMap, NewState}` | `card_handler` 从请求中取出卡牌 ID，调用 `card:upgrade/2` |
+| `<业务名>.erl` | 组织一次完整的业务操作，返回结果和更新后的状态 | `card` 检查升级条件、扣除金币、更新卡牌等级 |
+| `<业务名>_lib.erl` | 提供可复用的计算和数据操作，优先使用纯函数 | `card_lib` 计算升级消耗，供单次升级和一键升级共用 |
+| `<业务名>_mgr.erl` | 需要独立维护共享状态时，由监督树启动管理进程 | `rank_mgr` 接收多个玩家的积分更新，维护排行榜 |
+
+按需创建文件。当前心跳只读服务器时间，[network_handler.erl](../apps/card_game_server/src/mod/network/network_handler.erl) 就能完成，调用发生在连接进程内。后续玩家私有的背包和卡牌数据计划由各自的玩家进程管理。单个实体进程采用 `<业务名>_server`，监督进程采用 `<业务名>_sup`。例如 `player_server` 持有一个玩家的状态，`player_mgr` 维护在线玩家 ID 与进程的对应关系。
+
+给已有功能组加命令时，更新该组的协议定义、对应 handler 和必要的业务函数，同步客户端与测试。新功能组才需要在 [mapping.erl](../apps/card_game_server/src/protocol/mapping.erl) 登记组号、handler 和 gpb 模块。请求解码与响应编码由 [protocol_codec.erl](../apps/card_game_server/src/protocol/protocol_codec.erl) 统一处理。通用包头由 [protocol.erl](../apps/card_game_server/src/protocol/protocol.erl) 统一处理。
+
 ## 技术选型
 
 | 用途 | 首版基线 |
@@ -36,8 +51,8 @@
 
 ### 协议与配置
 
-- 每条 WebSocket 二进制消息携带 `[Len:32/little][Cmd:16/little][RequestId:64/little][Protobuf Body]`。Len 为后续字节数，正文由 Cmd 和收发方向决定。客户端与服务端共享 .proto 和协议号表，通过 `card-game.v1` 协商线格式。新增业务命令时明确方向、认证要求和字段布局。公网接入阶段采用 WSS。
-- 按 `Cmd div 100` 分组，每组独立定义 `proto_<组号>.proto`。每个命令号用一个外层 `Proto_<命令号>` 组织消息。请求和响应共用命令号，直接编解码内部的 `Request` 或 `Response`。当前 100 组由连接进程处理，已接入 10010 心跳和 10099 协议错误。后续登录和重连接入时按命令检查会话状态，角色业务由角色进程处理。
+- 每条 WebSocket 二进制消息携带 `[Len:32/little][Cmd:16/little][RequestId:64/little][Protobuf Body]`。Len 为后续字节数，正文由 Cmd 和收发方向决定。客户端与服务端共享 .proto 和协议号表，通过 `card-game.v2` 协商线格式。新增业务命令时明确方向、认证要求和字段布局。默认本地调试用 WS，已支持通过配置切换到 WSS。详见[协议编号与 WSS 改造](protocol.md)。
+- 按 `Cmd div 100` 分组，每组独立定义 `proto_<组号>.proto`。`mapping` 按组选择处理模块和 gpb 模块。`protocol_codec` 检查方向并调用生成的编解码函数，各组的 `handle/3` 匹配完整 Cmd 和解码后的参数。每个命令号用一个外层 `Proto_<命令号>` 组织消息。请求和响应共用命令号，直接编解码内部的 `Request` 或 `Response`。当前 10 组由连接进程处理，已接入 1001 心跳和 1002 协议错误。后续登录和重连接入时按命令检查会话状态，角色业务由角色进程处理。
 - 配置分为部署参数和静态数据。release 使用 OTP 配置，应用读取环境变量并校验端口、超时和数据库连接参数。静态数据先以少量 JSON 样例演示校验、加载和按 ID 查找，构建中运行同一校验入口，覆盖唯一键、类型、范围及引用关系。后续需要表格编辑时，用 CSV 导出步骤生成同格式 JSON。只有实测启动或查询开销达到瓶颈时，再引入 Erlang 常量模块或运行时只读缓存，生成输出保持可复现。 [rebar3 release 配置](https://rebar3.org/docs/deployment/releases/) · [OTP 27](https://www.erlang.org/downloads/27)。
 
 ### 状态与持久化
@@ -61,4 +76,4 @@
 
 ## 本次验证
 
-当前验证范围为固定包头、Protobuf 生成、固定字节用例和 WebSocket 心跳往返。MySQL 8.4 服务及登录、会话、角色恢复的端到端验证留待对应阶段。
+当前验证覆盖固定包头、Protobuf 生成、固定字节样例、WS/WSS 心跳往返、TLS 证书校验和连接关闭。MySQL 8.4 服务及登录、会话、角色恢复的端到端验证留待对应阶段。

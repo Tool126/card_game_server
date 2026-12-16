@@ -19,3 +19,4 @@ logs
 rebar3.crashdump
 *~
 /apps/card_game_server/src/generated/
+/_local/
