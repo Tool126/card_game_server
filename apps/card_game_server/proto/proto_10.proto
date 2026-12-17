@@ -13,7 +13,7 @@ message Proto_1001 {
   }
 }
 
-// 1002 协议错误
+// 1002 协议和业务共用的错误响应，SESSION_UNAVAILABLE 后关闭连接
 message Proto_1002 {
   message Response {
     uint32 cmd = 1; // 客户端发来的原命令号

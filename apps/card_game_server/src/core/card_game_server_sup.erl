@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%% @doc 顶层监督进程。它管理 Ranch 的监听器，具体连接由 Ranch 和 Cowboy 管理
+%% @doc 顶层监督进程。先启动会话管理器，再启动网关
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -20,6 +20,9 @@ start_link(Config) ->
     ).
 
 init(Config) ->
-    %% 返回启动说明，OTP 按说明启动监听器
+    %% 会话登记丢失后必须一并重启网关，避免旧连接沿用缓存的身份
+    Sessions = #{id => session_mgr, start => {session_mgr, start_link, []}},
     Listener = gateway:child_spec(Config),
-    {ok, {#{strategy => one_for_one}, [Listener]}}.
+    %% 允许短时间内恢复多次，持续崩溃则向上报告失败。
+    Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
+    {ok, {Flags, [Sessions, Listener]}}.

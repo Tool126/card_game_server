@@ -7,7 +7,9 @@ network_group_mapping_test() ->
     lists:foreach(fun(Cmd) ->
         ?assertEqual({ok, network_handler, proto_10_pb}, mapping:lookup(Cmd))
     end, lists:seq(1000, 1099)),
-    ?assertEqual({error, 'UNKNOWN_MODULE'}, mapping:lookup(1100)).
+    ?assertEqual({ok, session_handler, proto_11_pb}, mapping:lookup(1100)),
+    ?assertEqual({error, 'UNKNOWN_COMMAND'}, protocol_codec:decode_request(proto_11_pb, 1100, <<>>)),
+    ?assertEqual({error, 'UNKNOWN_MODULE'}, mapping:lookup(65535)).
 
 %% 业务入口只接收和返回 map，无需知道 Protobuf 类型名或包头格式。
 network_handler_test() ->
@@ -15,6 +17,11 @@ network_handler_test() ->
     {reply, #{server_time := Time}, State} = network_handler:handle(1001, #{}, State),
     ?assert(is_integer(Time)),
     ?assertEqual({error, 'UNKNOWN_COMMAND'}, network_handler:handle(1003, #{}, State)).
+
+heartbeat_business_test() ->
+    Before = erlang:system_time(second),
+    {ok, Time} = network:heartbeat(),
+    ?assert(Time >= Before andalso Time =< erlang:system_time(second)).
 
 %% 同一段残缺正文分别交给三个命令，只有允许接收的心跳才应进入解码步骤。
 request_codec_test() ->
@@ -28,6 +35,27 @@ request_codec_test() ->
 error_fixture_test() ->
     ?assertEqual(#{cmd => 1003, code => 'UNKNOWN_COMMAND'},
         proto_10_pb:decode_msg(<<8, 235, 7, 16, 4>>, 'Proto_1002.Response')).
+
+%% 业务层只能返回已定义的非零枚举原子，避免把未知数字或内部错误详情发给客户端。
+invalid_error_code_test() ->
+    State = #{phase => connected},
+    Expected = {packet(1002, 42, <<8, 205, 8, 16, 12>>), State},
+    lists:foreach(fun(Code) ->
+        ?assertEqual(Expected, protocol:error_response(1101, 42, Code, State))
+    end, [unknown_error, 'ERROR_CODE_UNSPECIFIED', 11, 88, {error, invalid_result}]).
+
+error_codes_round_trip_test() ->
+    Codes = common_pb:fetch_enum_def('ErrorCode'),
+    ?assertEqual(Codes, proto_10_pb:fetch_enum_def('ErrorCode')),
+    lists:foreach(fun(Code) ->
+        Result = protocol:error_response(1102, 42, Code, #{}),
+        Packet = case Code of
+            'SESSION_UNAVAILABLE' -> {close, Bin, #{}} = Result, Bin;
+            _ -> {Bin, #{}} = Result, Bin
+        end,
+        <<_:32, 1002:16/little, 42:64/little, Body/binary>> = Packet,
+        ?assertEqual(#{cmd => 1102, code => Code}, proto_10_pb:decode_msg(Body, 'Proto_1002.Response'))
+    end, [Code || {Code, N} <- Codes, N =/= 0]).
 
 %% 直接写出客户端发送的字节，避免测试和服务端使用同一个封包函数而漏掉格式错误。
 heartbeat_wire_format_test() ->

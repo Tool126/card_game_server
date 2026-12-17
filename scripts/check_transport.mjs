@@ -80,6 +80,15 @@ async function checkClient(id, data, closeCode) {
     const body = Buffer.from(event.data);
     assert.equal(body.readUInt16LE(4), 1001);
     assert.equal(body.readBigUInt64LE(6), id);
+    // The release has no synthetic ticket verifier, even when TLS is enabled.
+    const login = Buffer.from("0d0000004d0400000000000000000a0101", "hex");
+    login.writeBigUInt64LE(id, 6);
+    const result = once(socket, "message");
+    socket.send(login);
+    const expected = Buffer.from("0f000000ea03000000000000000008cd081000", "hex");
+    expected.writeBigUInt64LE(id, 6);
+    expected[18] = secure ? 10 : 9; // AUTH_UNAVAILABLE or WSS_REQUIRED
+    assert.deepEqual(Buffer.from((await result)[0].data), expected);
     const closed = once(socket, "close");
     socket.send(data);
     assert.equal((await closed)[0].code, closeCode);
@@ -87,4 +96,4 @@ async function checkClient(id, data, closeCode) {
 
 await Promise.all([checkClient(42n, "text", 1003), checkClient(43n, Buffer.alloc(65537), 1009)]);
 clearTimeout(deadline);
-console.log("Health, transport and subprotocol checks passed");
+console.log("Health, transport, subprotocol and login refusal checks passed");

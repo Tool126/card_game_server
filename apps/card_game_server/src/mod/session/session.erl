@@ -1,0 +1,97 @@
+%% 连接持有自己的会话状态，账号归属由 session_mgr 统一管理。
+-module(session).
+
+-export([connected/1, login/2, logout/1, matches_binding/2, disconnect/1]).
+
+-define(VERIFY_TIMEOUT, 2000).
+
+-spec connected(map()) -> map().
+connected(State) ->
+    State#{phase => connected, connected_at => erlang:monotonic_time(millisecond)}.
+
+-spec login(binary(), map()) -> {ok, pos_integer(), map()} | {error, common_pb:'ErrorCode'()}.
+login(_Ticket, #{phase := connected, transport := ws}) ->
+    {error, 'WSS_REQUIRED'};
+login(Ticket, #{phase := connected, transport := wss} = State) ->
+    maybe
+        {ok, AccountId} ?= verify(Ticket),
+        {ok, Ref} ?= bind(AccountId),
+        NewState = State#{phase => authenticated, account_id => AccountId, binding_ref => Ref},
+        {ok, AccountId, NewState}
+    end;
+login(_Ticket, _State) ->
+    {error, 'INVALID_STATE'}.
+
+bind(AccountId) ->
+    case session_mgr:bind(AccountId) of
+        Ref when is_reference(Ref) -> {ok, Ref};
+        {error, _} = Error -> Error
+    end.
+
+-spec logout(map()) -> {ok, map()} | {error, 'INVALID_STATE' | 'SESSION_UNAVAILABLE'}.
+logout(#{phase := authenticated, binding_ref := Ref} = State) ->
+    case session_mgr:logout(Ref) of
+        ok ->
+            NewState = maps:without([account_id, binding_ref], State),
+            {ok, NewState#{phase := connected}};
+        stale ->
+            {error, 'INVALID_STATE'};
+        {error, _} = Error -> Error
+    end;
+logout(_State) ->
+    {error, 'INVALID_STATE'}.
+
+%% 仅核对当前连接上的通知。执行登出等操作时仍由管理器核验所有权。
+-spec matches_binding(reference(), map()) -> boolean().
+matches_binding(Ref, #{binding_ref := Ref}) -> true;
+matches_binding(_Ref, _State) -> false.
+
+-spec disconnect(map() | undefined) -> ok.
+disconnect(#{binding_ref := Ref}) ->
+    session_mgr:disconnect(Ref);
+disconnect(_State) ->
+    ok.
+
+%% 只把凭据交给临时验证进程，管理器仅接收已确认的账号。
+verify(Ticket) when is_binary(Ticket), byte_size(Ticket) >= 1, byte_size(Ticket) =< 512 ->
+    case application:get_env(card_game_server, ticket_verifier) of
+        {ok, Verify} when is_function(Verify, 1) -> verify_with_timeout(Verify, Ticket);
+        _ -> {error, 'AUTH_UNAVAILABLE'}
+    end;
+verify(_) ->
+    {error, 'INVALID_TICKET'}.
+
+verify_with_timeout(Verify, Ticket) ->
+    {Pid, Mon} = spawn_monitor(fun() ->
+        %% 即使连接被强制结束，阻塞的验证器也有独立的存活上限。
+        {ok, Timer} = timer:kill_after(?VERIFY_TIMEOUT),
+        Result = run_verifier(Verify, Ticket),
+        timer:cancel(Timer),
+        exit({verified, Result})
+    end),
+    receive
+        {'DOWN', Mon, process, Pid, {verified, Result}} -> Result;
+        {'DOWN', Mon, process, Pid, _} ->
+            logger:warning("Ticket verifier stopped before returning"),
+            {error, 'AUTH_UNAVAILABLE'}
+    after ?VERIFY_TIMEOUT ->
+        exit(Pid, kill),
+        demonitor(Mon, [flush]),
+        logger:warning("Ticket verification timed out"),
+        {error, 'AUTH_UNAVAILABLE'}
+    end.
+
+%% 在外部回调边界隔离异常。异常值和调用参数可能包含凭据，只记录异常类别。
+run_verifier(Verify, Ticket) ->
+    try Verify(Ticket) of
+        {ok, Id} when is_integer(Id), Id > 0, Id =< 16#FFFFFFFFFFFFFFFF -> {ok, Id};
+        {error, invalid_ticket} -> {error, 'INVALID_TICKET'};
+        {error, _} -> {error, 'AUTH_UNAVAILABLE'};
+        _ ->
+            logger:warning("Ticket verifier returned an invalid result"),
+            {error, 'AUTH_UNAVAILABLE'}
+    catch
+        Class:_Reason ->
+            logger:error("Ticket verifier failed (~p)", [Class]),
+            {error, 'AUTH_UNAVAILABLE'}
+    end.

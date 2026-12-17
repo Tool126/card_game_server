@@ -18,9 +18,9 @@ child_spec(Config = #{
     %% 每条路由的第三项会传给处理模块的 init/2 作为第二个参数
     Dispatch = cowboy_router:compile([
         {'_', [
-            {"/health/live", health_handler, <<"live\n">>},
-            {"/health/ready", health_handler, <<"ready\n">>},
-            {"/ws", websocket_handler, WebSocketOptions}
+            {"/health/live", health_handler, live},
+            {"/health/ready", health_handler, ready},
+            {"/ws", websocket_handler, {maps:get(transport, Config), WebSocketOptions}}
         ]}
     ]),
     %% Ranch 管理监听套接字，Cowboy 处理接入后的 HTTP 和 WebSocket

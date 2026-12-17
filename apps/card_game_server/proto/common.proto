@@ -10,4 +10,10 @@ enum ErrorCode {
   UNKNOWN_COMMAND = 4;        // 未知命令
   INVALID_DIRECTION = 5;      // 消息发送方向错误
   UNKNOWN_MODULE = 6;         // 未知功能模块
+  INVALID_STATE = 7;          // 当前连接状态不允许执行命令
+  INVALID_TICKET = 8;         // 登录凭据无效
+  WSS_REQUIRED = 9;           // 登录需要 WSS
+  AUTH_UNAVAILABLE = 10;      // 认证服务不可用
+  SESSION_UNAVAILABLE = 11;   // 会话操作结果不确定，需要重新连接
+  INTERNAL_ERROR = 12;        // 服务端返回了不符合约定的错误码
 }

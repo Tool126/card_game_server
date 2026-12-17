@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package card_game;
+
+// 1101 登录
+message Proto_1101 {
+  message Request {
+    bytes ticket = 1; // 验证器签发的凭据
+  }
+
+  message Response {
+    reserved 1;
+    reserved "result";
+    uint64 account_id = 2;  // 账号 ID，由服务端确定
+  }
+}
+
+// 1102 登出，保留当前 WebSocket 连接
+message Proto_1102 {
+  message Request {}
+
+  message Response {
+    reserved 1;
+    reserved "result";
+  }
+}
+
+// 1105 账号在其他连接登录，推送后关闭旧连接
+message Proto_1105 {
+  message Push {
+    enum Reason {
+      REASON_UNSPECIFIED = 0;
+      REPLACED = 1;
+    }
+    Reason reason = 1;
+  }
+}

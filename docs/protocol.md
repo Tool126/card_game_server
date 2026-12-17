@@ -21,7 +21,7 @@
 
 ### 旧客户端如何升级
 
-1. 从 [proto/](../apps/card_game_server/proto) 取得 `common.proto` 和 `proto_10.proto`，重新生成客户端语言的类型。移除旧的 `proto_100` 类型引用。已在旧版本构建过的服务端工作区最好在切换分支前执行 `rebar3 clean`，避免删除旧 schema 后插件找不到对应的旧生成文件。
+1. 从 [proto/](../apps/card_game_server/proto) 取得 `common.proto`、`proto_10.proto` 和 `proto_11.proto`，重新生成客户端语言的类型。移除旧的 `proto_100` 类型引用。已在旧版本构建过的服务端工作区最好在切换分支前执行 `rebar3 clean`，避免删除旧 schema 后插件找不到对应的旧生成文件。
 2. 在握手时声明 `card-game.v2`。只声明 v1 或没有声明子协议，会在 HTTP 升级阶段收到 400。如果客户端同时声明 v1 和 v2，服务端选择 v2，客户端要按协商结果发包。
 3. 发送 `1001` 并用 `Proto_1001.Request` 编码。正常响应按 `Proto_1001.Response` 解析。先识别响应 Cmd，再决定正文类型，这样才能单独处理 `1002`。
 4. 选择对应地址和信任的 CA。默认开发地址为 `ws://127.0.0.1:8080/ws`，随文示例为 `wss://localhost:8443/ws`。协议版本和地址需要各自配置。
@@ -52,23 +52,56 @@ Cmd rem 100.         %% 1，组内第一个操作
 | 20000～59999 | 跨服和大型玩法等扩展 | 待分配 |
 | 60000～65535 | 系统保留 | 暂不分配 |
 
-**本次只注册 10 组中的两条命令。** 表中其余功能是编号规划。玩法一致、仅奖励或开放时间不同的活动，可以共享协议，用正文中的活动 ID 区分。
+**当前已注册 10 组和 11 组。** 表中其余功能是编号规划。玩法一致、仅奖励或开放时间不同的活动，可以共享协议，用正文中的活动 ID 区分。
 
 | Cmd | 功能与方向 | 当前状态 |
 | --- | --- | --- |
 | 1001 | 心跳，客户端请求为空，服务端返回 Unix 秒数 | 已实现 |
 | 1002 | 通用错误，服务端返回原 Cmd 和错误码 | 已实现 |
 | 1003～1005 | 时间查询、断开通知、延迟检测 | 预留，发送时返回未知命令 |
-| 1101～1105 | 登录、登出、会话恢复、失效通知、重复登录通知 | 规划，11 组尚未注册 |
+| 1101 | 登录，connected 状态可请求 | 已接入，仅测试 WSS 提供合成账号验证器 |
+| 1102 | 登出，authenticated 状态可请求 | 已接入，成功后回到 connected |
+| 1103、1104 | 恢复、失效通知 | 预留，返回未知命令 |
+| 1105 | 顶号通知，仅服务端发送 | 已接入，Push 后关闭旧连接 |
 | 1201～1204 | 角色列表、创建角色、进入游戏、退出角色 | 规划，12 组尚未注册 |
 
 以后新增操作，先在表中确定所属功能和方向，再修改对应组的 `.proto` 和处理模块。响应与请求共用命令号，主动推送可以单独定义 `Push`。组内未注册的命令无法仅凭一个合法的编号被执行。
+
+### 11 组的客户端约定
+
+客户端与服务端共享 [proto_11.proto](../apps/card_game_server/proto/proto_11.proto)。握手后连接处于 `connected`。游戏心跳随时可发，身份保持不变。
+
+**客户端升级**需要重新生成三份协议的类型，并更新收包逻辑。保留 `card-game.v2`、原包头和请求格式。旧版会话客户端依赖的 `result` 已移除，请与服务端同步升级。两个成功响应都用 `reserved` 禁止复用旧字段号 1 和名称 `result`。
+
+- `1101.Request` 字段 1 为 `bytes ticket`，允许 1～512 字节。登录成功回 `1101`，`Proto_1101.Response` 只返回字段 2 的 `uint64 account_id`。
+- `1102.Request` 和 `1102.Response` 正文都为空。收到与请求编号一致的 `1102` 表示登出成功，连接回到 `connected`。
+- 收到 `1002`，用 `Proto_1002.Response` 解析原命令号 `cmd` 和公共错误码 `code`。包头可信时保留原请求编号。除会话结果不确定外，业务失败后连接状态保持不变。包头、方向和正文检查先于业务校验。
+
+| 请求场景 | 回包 Cmd | 正文十六进制 | 解析结果 |
+| --- | --- | --- | --- |
+| 登录账号 101 成功 | 1101 | `10 65` | `account_id = 101` |
+| 登出成功 | 1102 | 空 | 已登出 |
+| 已登录又登录 | 1002 | `08 CD 08 10 07` | `cmd = 1101, INVALID_STATE = 7` |
+| 未登录或绑定失效时登出 | 1002 | `08 CE 08 10 07` | `cmd = 1102, INVALID_STATE = 7` |
+| WSS 登录凭据无效 | 1002 | `08 CD 08 10 08` | `cmd = 1101, INVALID_TICKET = 8` |
+| WS 登录 | 1002 | `08 CD 08 10 09` | `cmd = 1101, WSS_REQUIRED = 9` |
+| WSS 认证不可用或登记已取消 | 1002 | `08 CD 08 10 0A` | `cmd = 1101, AUTH_UNAVAILABLE = 10` |
+| 登录登记可能已生效，未能确认 | 1002 | `08 CD 08 10 0B` | `cmd = 1101, SESSION_UNAVAILABLE = 11` |
+| 登出结果不确定 | 1002 | `08 CE 08 10 0B` | `cmd = 1102, SESSION_UNAVAILABLE = 11` |
+| 登录业务返回非法错误码 | 1002 | `08 CD 08 10 0C` | `cmd = 1101, INTERNAL_ERROR = 12` |
+
+- 验证凭据最多等待 2 秒。登录登记与登出各自最多等待 1 秒。收到错误码 10 可在原连接稍后重试。收到 11 后丢弃本地登录状态，重新连接并登录。服务端依次发送错误包和关闭帧（码 `1011`），断网时不能保证两者都送达。
+- 错误码 12 表示业务返回值不符合约定。客户端可提示服务异常，避免自动重复提交。服务端记录命令号，便于定位对应的 handler。
+
+- `1105.Push` 的 `RequestId` 为 0，正文为 `08 01`，表示 `REPLACED`。旧连接随后收到 WebSocket 关闭码 `4001`。网络中断时可能收不到推送，旧绑定依然失效。客户端反向发送 1105 会得到 `INVALID_DIRECTION`。
+
+完整字节样例见 [session_smoke.mjs](../scripts/session_smoke.mjs)。执行 `rebar3 ct` 可验证客户端收发。
 
 ## 3. 按代码顺序改造协议
 
 ### 第一步，把网络功能从登录命名中分离
 
-心跳不依赖账号。将消息源文件改名后，把外层消息改成 `Proto_1001` 与 `Proto_1002`，继续使用内部 `Request` 和 `Response` 组织数据。直接编码内部消息，外层类型不会多占网络字节。[common.proto](../apps/card_game_server/proto/common.proto) 里的 `ErrorCode` 表示错误原因，编号与功能组独立，本次没有调整。
+心跳不依赖账号。将消息源文件改名后，把外层消息改成 `Proto_1001` 与 `Proto_1002`，继续使用内部 `Request` 和 `Response` 组织数据。直接编码内部消息，外层类型不会多占网络字节。[common.proto](../apps/card_game_server/proto/common.proto) 里的 `ErrorCode` 表示错误原因，编号与功能组独立，保留 0～7 并追加了 8～12。0 是枚举默认值，不能用于错误回包。
 
 [应用的 rebar.config](../apps/card_game_server/rebar.config) 已经配置了编译钩子。执行 `rebar3 compile` 后会从新文件名生成 `src/generated/proto_10_pb.erl`，不需要手改生成代码。想检查实际生成了哪些类型，可以在项目根目录执行下面的命令。
 
@@ -88,17 +121,19 @@ lookup(Cmd) ->
     group(Cmd div 100).
 
 group(10) -> {ok, network_handler, proto_10_pb};
+group(11) -> {ok, session_handler, proto_11_pb};
 group(_) -> {error, 'UNKNOWN_MODULE'}.
 ~~~
 
-[protocol.erl](../apps/card_game_server/src/protocol/protocol.erl) 校验长度和请求 ID 后，`dispatch/4` 按组取得 Handler 和 Codec，调用 [protocol_codec.erl](../apps/card_game_server/src/protocol/protocol_codec.erl) 解码，再执行 `Handler:handle(Cmd, RequestMap, State)`。处理模块由服务端的静态表指定。当前所有调用都在连接进程里完成。
+[protocol.erl](../apps/card_game_server/src/protocol/protocol.erl) 校验长度和请求 ID 后，`dispatch/4` 按组取得 Handler 和 Codec，调用 [protocol_codec.erl](../apps/card_game_server/src/protocol/protocol_codec.erl) 解码，再执行 `Handler:handle(Cmd, RequestMap, State)`。处理模块由服务端的静态表指定。解码、handler 和编码在连接进程里运行，登录和登出会调用独立的会话管理进程。
 
 | 客户端发来的 Cmd | `lookup/1` 结果 | 接下来发生什么 |
 | --- | --- | --- |
 | 1001 | `{ok, network_handler, proto_10_pb}` | 解码心跳，读取服务器时间，编码响应 |
 | 1002 | `{ok, network_handler, proto_10_pb}` | 只允许服务端发送，返回 `INVALID_DIRECTION` |
 | 1003 | `{ok, network_handler, proto_10_pb}` | 组内未实现，返回 `UNKNOWN_COMMAND` |
-| 1101 | `{error, 'UNKNOWN_MODULE'}` | 11 组尚未登记，跳过组内处理 |
+| 1101 | `{ok, session_handler, proto_11_pb}` | 解码登录，核对状态、传输方式和凭据 |
+| 1201 | `{error, 'UNKNOWN_MODULE'}` | 12 组尚未登记，跳过组内处理 |
 
 [network_handler.erl](../apps/card_game_server/src/mod/network/network_handler.erl) 返回 `{reply, ReplyMap, NewState}`。公共组件编码响应，协议层带回原 Cmd 和 RequestId。返回 `{error, Code}` 时，协议层保留原状态，统一编码 `1002`。即使原包头损坏、找不到组，也可以直接使用 10 组的错误协议。具体调用见[心跳流程](current-workflow.md#第五步解码后交给业务模块)。
 
@@ -109,25 +144,35 @@ group(_) -> {error, 'UNKNOWN_MODULE'}.
 ~~~protobuf
 message Proto_1005 {
   message Request { uint32 value = 1; }
-  message Response { uint32 result = 2; }
+  message Response { uint32 value = 2; }
 }
 ~~~
 
-在 `network_handler:handle/3` 兜底子句前加一条，再执行 `rebar3 compile`。
+在 `network_handler:handle/3` 兜底子句前增加路由。
 
 ~~~erlang
 handle(1005, #{value := N}, State) ->
-    {reply, #{result => N + 1}, State#{last_value => N}};
+    case network:increment(N, State) of
+        {ok, Value, NewState} ->
+            {reply, #{value => Value}, NewState}
+    end;
 ~~~
 
-客户端传 `value = 7`，请求正文为 `<<8,7>>`。业务函数直接得到 `N = 7`，返回 `#{result => 8}`，组件自动编码出 `<<16,8>>`。响应字段编号是 2，所以首字节与请求不同。`last_value` 留在连接状态中，不会发给客户端。
+在 `network.erl` 中导出并实现 `increment/2`，再执行 `rebar3 compile`。
+
+~~~erlang
+increment(N, State) ->
+    {ok, N + 1, State#{last_value => N}}.
+~~~
+
+客户端传 `value = 7`，请求正文为 `<<8,7>>`。业务函数得到 `N = 7`，返回 `{ok, 8, NewState}`。handler 将结果组装成 `#{value => 8}`，组件自动编码出 `<<16,8>>`。响应字段编号是 2，所以首字节与请求不同。`last_value` 留在连接状态中，不会发给客户端。
 
 - 每条可请求且会回包的命令按 `Proto_<Cmd>.Request` 和 `Proto_<Cmd>.Response` 命名。缺少 `Response` 时，回包编码会失败。只有服务端发送的 `1002` 只定义 `Response`，客户端反向发送会得到 `INVALID_DIRECTION`。
-- 组内新增命令时同步客户端和测试，`mapping`、`protocol` 和 `protocol_codec` 都不用改。首次接入 11 组时，新建 `proto_11.proto` 和业务 handler，在映射表中登记一次 `group(11) -> {ok, login_handler, proto_11_pb};`。
+- 组内新增命令时同步客户端和测试，`mapping`、`protocol` 和 `protocol_codec` 都不用改。首次接入新组时，参照 11 组新建协议和 handler，再登记映射。
 
 ### 第三步，让握手拦住旧客户端
 
-[WebSocket 处理器](../apps/card_game_server/src/network/websocket_handler.erl) 的 `init/2` 检查 `Sec-WebSocket-Protocol`。服务端只在客户端提供了 v2 时同意升级。客户端需要检查服务端回显的版本。TLS 加密和这个版本检查解决不同问题，建立 WSS 后仍要协商游戏子协议。
+[WebSocket 处理器](../apps/card_game_server/src/gateway/websocket_handler.erl) 的 `init/2` 检查 `Sec-WebSocket-Protocol`。服务端只在客户端提供了 v2 时同意升级。客户端需要检查服务端回显的版本。TLS 加密和这个版本检查解决不同问题，建立 WSS 后仍要协商游戏子协议。
 
 ### 第四步，核对实际字节
 
@@ -159,7 +204,8 @@ card_game_server_app:start/2
        └─ wss → 同样的检查，再调用 gateway_tls:validate/2
                     ↓ 成功后
      card_game_server_sup:start_link/1
-       └─ gateway:child_spec/1
+       ├─ session_mgr:start_link/0
+       └─ Ranch 网关（由 gateway:child_spec/1 描述）
              └─ transport/1 选择一组模块和套接字参数
                    ├─ ws  → ranch_tcp + cowboy_clear
                    └─ wss → ranch_ssl + cowboy_tls
@@ -167,7 +213,7 @@ card_game_server_app:start/2
 
 [配置模块](../apps/card_game_server/src/core/card_game_server_config.erl) 只接受原子 `ws` 和 `wss`。WSS 分支在 `load_options([], Config)` 的通用成功分支之前，保证匹配到加密模式时先检查文件。失败时 `start/2` 把错误交回 OTP，顶层监督进程不会启动。默认配置是 WS，所以部署加密环境时必须明确设置 `transport`，只改端口号不会启用加密。
 
-[网关模块](../apps/card_game_server/src/network/gateway.erl) 的 `transport/1` 返回三元组。以 WSS 为例，第一项告诉 Ranch 使用 SSL 套接字，第二项告诉 Cowboy 处理 TLS 连接，第三项追加到 `socket_opts`。
+[网关模块](../apps/card_game_server/src/gateway/gateway.erl) 的 `transport/1` 返回三元组。以 WSS 为例，第一项告诉 Ranch 使用 SSL 套接字，第二项告诉 Cowboy 处理 TLS 连接，第三项追加到 `socket_opts`。
 
 ~~~erlang
 {ranch_ssl, cowboy_tls, [
@@ -194,14 +240,14 @@ card_game_server_app:start/2
   │                                                handle_binary/2
   │                                                lookup(1001)
   │                                                protocol_codec:decode_request/3
-  │                                                network_handler:handle/3
+  │                                                network_handler:handle/3 → network:heartbeat/0
   │ ◀─ 加密的 WebSocket 响应 ────────────────────── 编码、封包、加密
   │    客户端解密后读取 RequestId 和 server_time
 ~~~
 
 **加密范围包含游戏包头和正文。** 服务端的 `websocket_handle/2` 已经拿到解密并还原的游戏包，因此仍可使用原来的 Erlang 二进制模式匹配。脚本也在解密之后打印十六进制数据，所以看到 `E9 03` 是正常的。网络上仍可以观察到连接地址、流量大小和时序。TLS 提供的传输保护见 [RFC 6455 第 10.6 节](https://www.rfc-editor.org/rfc/rfc6455.html#section-10.6)。
 
-本次使用服务端证书认证。没有启用双向 TLS 或游戏层二次加密，也不涉及玩家账号认证、授权、重放处理和奖励幂等。握手成功后连接的初始状态仍是 `#{}`。
+本次使用服务端证书认证。没有启用双向 TLS 或游戏层二次加密。握手后连接处于 `connected`，直到 1101 验证通过才进入 `authenticated`。
 
 ## 5. 证书由谁检查
 
@@ -218,7 +264,7 @@ card_game_server_app:start/2
 
 [generate_dev_certs.sh](../scripts/generate_dev_certs.sh) 使用 Bash 和 OpenSSL，在新目录生成 RSA 开发证书。`umask 077` 限制新文件权限。CA 有效期 30 天，服务器证书 14 天。脚本显式设置 CA 扩展，避免与部分机器上 OpenSSL 默认配置的 `basicConstraints` 重复。签发完成后用 `openssl verify` 校验服务器身份，再从 [sys.wss.config.example](../config/sys.wss.config.example) 生成带绝对路径的本地配置。release 会切换工作目录，绝对路径可以避免证书定位错误。
 
-[gateway_tls:validate/2](../apps/card_game_server/src/network/gateway_tls.erl) 在监听前做三项检查。
+[gateway_tls:validate/2](../apps/card_game_server/src/gateway/gateway_tls.erl) 在监听前做三项检查。
 
 1. `read_pem/3` 从磁盘读取文件并解码 PEM。参数为空、文件不存在或格式错误时，返回对应配置项和原因，避免把原始私钥字节放进错误元组。
 2. `certificate/1` 解析证书链，取第一张证书的公钥。`private_key/1` 解码单个未加口令的 PEM 私钥。首版面向常规 RSA 和 ECDSA 证书，开发脚本生成 RSA。
@@ -309,8 +355,8 @@ scripts/test_transport.sh
 
 | 测试入口 | 验证内容 |
 | --- | --- |
-| [协议单元测试](../apps/card_game_server/test/protocol_tests.erl) | 23 项，含自动编解码、整组路由、处理模块的命令匹配、固定时间字节、最大请求 ID、错误方向、未知字段和旧命令拒绝 |
-| [配置单元测试](../apps/card_game_server/test/game_config_tests.erl) | 5 项，含明文模式、未知模式、缺少证书、文件不存在和格式错误 |
+| [协议单元测试](../apps/card_game_server/test/protocol_tests.erl) | 含心跳业务、自动编解码、整组路由、处理模块的命令匹配、固定时间字节、最大请求 ID、错误方向、未知字段和旧命令拒绝 |
+| [配置单元测试](../apps/card_game_server/test/game_config_tests.erl) | 检查明文模式、未知模式、证书缺失或格式错误、空闲超时和消息大小边界，以及最大登录请求能否放入最小允许的消息上限 |
 | [test_transport.sh](../scripts/test_transport.sh) | 临时创建 CA 和证书，检查缺失、损坏或不匹配的私钥，依次启动 WS/WSS，测试结束关闭应用并清理临时目录 |
 | [check_transport.mjs](../scripts/check_transport.mjs) | 两种模式的健康检查、子协议拒绝和协商、并发连接、文本和超限关闭。另对加密入口验证 TLS 1.2、1.3，拒绝不受信任的 CA、错误主机名以及明文 WebSocket |
 | [protocol_smoke.mjs](../scripts/protocol_smoke.mjs) | 两种模式各发送 12 组相同应用层消息，逐字节检查错误回包，解析心跳响应并按本机发送和接收时间检查秒数 |

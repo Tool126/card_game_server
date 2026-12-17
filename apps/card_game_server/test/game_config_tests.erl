@@ -25,7 +25,8 @@ check_config(Settings, Check) ->
         {error, {already_loaded, App}} -> ok
     end,
     %% 应用环境由测试进程共享。先保存旧值，after 保证断言失败时也能恢复，避免影响下一项测试。
-    Saved = [{Key, application:get_env(App, Key)} || Key <- [transport, tls_certfile, tls_keyfile]],
+    Keys = lists:usort([tls_certfile, tls_keyfile | proplists:get_keys(Settings)]),
+    Saved = [{Key, application:get_env(App, Key)} || Key <- Keys],
     try
         lists:foreach(fun({Key, _}) -> application:unset_env(App, Key) end, Saved),
         lists:foreach(fun({Key, Value}) -> application:set_env(App, Key, Value) end, Settings),
@@ -36,3 +37,23 @@ check_config(Settings, Check) ->
             ({Key, {ok, Value}}) -> application:set_env(App, Key, Value)
         end, Saved)
     end.
+
+websocket_bounds_test_() ->
+    [?_test(check_config([{Key, Value}], fun(Result) ->
+        case Valid of
+            true -> ?assertMatch({ok, #{Key := Value}}, Result);
+            false -> ?assertEqual({error, {invalid_config, Key, Value}}, Result)
+        end
+    end)) || {Key, Min, Max} <- [
+        {websocket_idle_timeout, 1000, 86400000},
+        {websocket_max_message_size, 529, 16777216}
+    ], {Value, Valid} <- [{Min-1, false}, {Min, true}, {Max, true},
+        {Max+1, false}, {1, false}, {Min * 1.0, false}]].
+
+largest_login_fits_test() ->
+    Ticket = binary:copy(<<1>>, 512),
+    Body = proto_11_pb:encode_msg(#{ticket => Ticket}, 'Proto_1101.Request'),
+    Size = 14 + byte_size(Body),
+    check_config([{websocket_max_message_size, Size - 1}], fun(Result) ->
+        ?assertEqual({error, {invalid_config, websocket_max_message_size, Size - 1}}, Result)
+    end).

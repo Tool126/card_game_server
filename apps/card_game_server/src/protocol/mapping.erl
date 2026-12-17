@@ -9,4 +9,5 @@ lookup(Cmd) ->
     group(Cmd div 100).
 
 group(10) -> {ok, network_handler, proto_10_pb};
+group(11) -> {ok, session_handler, proto_11_pb};
 group(_) -> {error, 'UNKNOWN_MODULE'}.

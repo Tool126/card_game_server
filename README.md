@@ -3,7 +3,7 @@ card_game_server
 
 基于 Erlang/OTP 的游戏服务端框架。
 
-按启动顺序阅读 [当前项目工作流程](docs/current-workflow.md)。业务代码按功能放在 `src/mod/<业务名>/`，可从[网络协议处理模块](apps/card_game_server/src/mod/network/network_handler.erl)和[业务模块规范](docs/implementation-plan.md#业务模块规范)开始阅读。后续开发顺序见[实施计划](docs/implementation-plan.md)。
+按启动顺序阅读 [当前项目工作流程](docs/current-workflow.md)。[网关](apps/card_game_server/src/gateway/)负责 HTTP、WS 和 WSS 接入。[协议层](apps/card_game_server/src/protocol/)负责拆包、编解码和分组。业务代码放在 `src/mod/<业务名>/`，例如 [session_handler](apps/card_game_server/src/mod/session/session_handler.erl) 将登录请求转交给 [session](apps/card_game_server/src/mod/session/session.erl)。详见[业务模块规范](docs/implementation-plan.md#业务模块规范)。后续开发顺序见[实施计划](docs/implementation-plan.md)。
 
 ## 构建
 
@@ -28,7 +28,7 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 WebSocket 地址为 `ws://127.0.0.1:8080/ws`，客户端声明子协议 `card-game.v2`。每条二进制消息携带一个 `[Len:32/little][Cmd:16/little][RequestId:64/little][Protobuf Body]` 游戏包。`Len` 等于 `10 + Body` 字节数，`RequestId` 在响应中原样带回。
 
-协议按 `Cmd div 100` 分组。客户端和服务端共用 [proto_10.proto](apps/card_game_server/proto/proto_10.proto) 和 [common.proto](apps/card_game_server/proto/common.proto)，编译时由 gpb 生成编解码模块。心跳请求和响应共用 `1001`，直接编码 `Proto_1001.Request`（空正文）或 `Proto_1001.Response`（服务器 Unix 秒数）。协议错误通过 `1002` 的 `Proto_1002.Response` 返回原命令号和错误码。
+协议按 `Cmd div 100` 分组。客户端和服务端共用 [proto_10.proto](apps/card_game_server/proto/proto_10.proto) 和 [common.proto](apps/card_game_server/proto/common.proto)，编译时由 gpb 生成编解码模块。心跳请求和响应共用 `1001`，直接编码 `Proto_1001.Request`（空正文）或 `Proto_1001.Response`（服务器 Unix 秒数）。协议和业务错误统一通过 `1002` 的 `Proto_1002.Response` 返回原命令号和错误码。
 
 升级客户端时请将子协议从 `card-game.v1` 切换为 `card-game.v2`，更新心跳和错误的命令号并重新生成消息类型。包头布局不变。详见[协议号表](docs/current-workflow.md#3-协议定义)和[固定字节样例](docs/current-workflow.md#12-应用层心跳)。
 
@@ -54,7 +54,7 @@ node scripts/protocol_smoke.mjs ws://127.0.0.1:8080/ws
 ].
 ```
 
-空闲超时单位为毫秒，消息大小单位为字节。端口设为 `0` 时由操作系统分配端口。修改配置后重新构建 release，也可以用 `RELX_CONFIG_PATH` 指向一份独立的 `sys.config` 文件。
+空闲超时允许 1000～86400000 毫秒，单条消息上限允许 529～16777216 字节，含包头。超出范围时服务会拒绝启动。端口设为 `0` 时由操作系统分配端口。修改配置后重新构建 release，也可以用 `RELX_CONFIG_PATH` 指向一份独立的 `sys.config` 文件。
 
 ## 本地 WSS
 
@@ -78,4 +78,16 @@ NODE_EXTRA_CA_CERTS="$PWD/_local/certs/ca.crt" \
 _build/prod/rel/card_game_server/bin/card_game_server stop
 ~~~
 
-完整回归可运行 `rebar3 do clean, compile, eunit`、`rebar3 as prod release`、`scripts/test_transport.sh`。集成测试会自行生成临时 CA，在随机端口依次启动 WS 和 WSS，结束后清理临时文件。
+## 登录与会话测试
+
+[proto_11.proto](apps/card_game_server/proto/proto_11.proto) 定义了登录 `1101`、登出 `1102` 和顶号通知 `1105`。同一账号由最后成功登录的连接持有。登出保留连接，断线立即清理，暂不支持恢复。详见[会话流程](docs/current-workflow.md#实验四两个客户端登录同一账号)。
+
+**会话客户端升级**请从同一版本的 `common.proto`、`proto_10.proto` 和 `proto_11.proto` 重新生成类型。握手仍用 `card-game.v2`。客户端先按响应 Cmd 判断结果，`1002` 表示失败，`1101` 成功只返回 `account_id`，`1102` 成功正文为空。旧客户端依赖的 `result` 已移除，需与服务端同步升级。
+
+**异常处理**请同步更新 `common.proto`。认证超时或登录登记已取消时返回 `AUTH_UNAVAILABLE = 10`，可在原连接稍后重试。登录或登出结果不确定时返回 `SESSION_UNAVAILABLE = 11`，随后以 WebSocket 码 `1011` 关闭，客户端需要重连并重新登录。业务返回非法错误码时统一回 `INTERNAL_ERROR = 12`。详见[客户端约定](docs/protocol.md#11-组的客户端约定)。
+
+`/health/live` 检查 HTTP 接入。`/health/ready` 还要求会话管理器在 200 毫秒内响应，否则返回 HTTP 503。就绪检查不校验账号验证器。
+
+运行 `rebar3 ct` 即可用合成账号体验双客户端登录。测试自行启动临时 WSS 服务，注入测试验证器，调用 [session_smoke.mjs](scripts/session_smoke.mjs)，结束后停止服务并清理证书。正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
+
+完整回归可运行 `rebar3 do clean, compile, eunit`、`rebar3 ct`、`rebar3 as prod release`、`scripts/test_transport.sh`。集成测试会自行生成临时 CA，在随机端口依次启动 WS 和 WSS，结束后清理临时文件。

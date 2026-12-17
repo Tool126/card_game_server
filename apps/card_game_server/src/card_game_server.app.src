@@ -1,7 +1,7 @@
 {application, card_game_server, [
     {description, "An OTP game server"},
     {vsn, "0.1.0"},
-    {registered, []},
+    {registered, [card_game_server_sup, session_mgr]},
     %% 应用的入口模块
     {mod, {card_game_server_app, []}},
     %% 本应用依赖的应用，先于应用启动

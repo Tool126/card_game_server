@@ -1,6 +1,6 @@
 # 从启动到第一条心跳，读懂卡牌游戏服务端
 
-**现在能跑通的游戏交互是客户端连上服务器，发一条心跳，拿到服务器的时间。** 还可以故意发一条不认识的命令，收到具体的错误，再在同一条连接上继续通信。账号、角色、数据库和卡牌对局还没有接入。
+**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、登出和顶号。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。正式账号系统、角色、数据库和卡牌对局还没有接入。
 
 假设你要写游戏的启动界面。界面上有三行字，当前代码能让前两行亮起来。
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 已连接 | WebSocket 握手成功，双方选定 `card-game.v2` | 能做到 |
 | 服务器时间 | 发送 `1001`，读出响应里的 `server_time` | 能做到 |
-| 欢迎回来，玩家小明 | 服务端验证账号，返回对应角色 | 还没有。规划中的登录号 `1101` 所属的 11 组尚未注册 |
+| 登录成功 | 服务端验证凭据，返回账号 ID | 测试环境可用，角色功能待接入 |
 
 整篇跟着同一条请求走。客户端问“现在几点了”，用 `1001` 表示要做的事，用 `42` 标记这一次提问。等响应回来，我们要知道谁收到了问题、哪行 Erlang 取了时间、客户端怎么认出这是给自己的回答。
 
@@ -34,7 +34,7 @@ rebar3 as prod release
 _build/prod/rel/card_game_server/bin/card_game_server foreground
 ~~~
 
-前两步把代码编译好并运行单元测试，当前应看到 `26 tests, 0 failures`。第三步生成一个能独立启动的目录，叫 **release**。最后一行才真正启动服务。`foreground` 会占用这个终端，暂时没有新输出也很正常，保持它打开。
+前两步把代码编译好并运行单元测试。测试结束时，确认输出中有 `0 failures`。第三步生成一个能独立启动的目录，叫 **release**。最后一行才真正启动服务。`foreground` 会占用这个终端，暂时没有新输出也很正常，保持它打开。
 
 ### 终端 B 负责扮演客户端
 
@@ -90,6 +90,7 @@ TCP 在这里提供按顺序传输的字节流。WebSocket 让双方在一条连
 ~~~text
 运行中的进程关系（简化）
 card_game_server_sup                 顶层监督进程
+├── session_mgr                     所有连接共享的账号登记
 └── Ranch 网关监督子树
     ├── 监听与接收连接的进程
     ├── 客户端 A 的连接处理进程       自己的 State
@@ -101,19 +102,32 @@ websocket_handle/2
     └── dispatch/4
         ├── mapping:lookup/1
         ├── protocol_codec:decode_request/3 → proto_10_pb:decode_msg/2
-        ├── network_handler:handle/3
+        ├── network_handler:handle/3 → network:heartbeat/0
         ├── protocol_codec:encode_response/3 → proto_10_pb:encode_msg/2
         └── packet/3
 ~~~
 
-`handle/3` 的 `3` 表示它接收三个参数。`State` 是连接处理器交给下一次回调的数据。当前每条连接初始都是空 map `#{}`，处理心跳后仍是空 map。它还没有存放玩家账号。
+`handle/3` 的 `3` 表示它接收三个参数。`State` 是连接处理器交给下一次回调的数据。每条连接独立保存传输方式、建立时间和阶段。心跳保持这份状态不变。登录后才会加上账号 ID 和绑定引用。
 
-### 两个 network 目录怎么分工
+### 网关、协议和业务怎么分工
 
-- [src/network/](../apps/card_game_server/src/network/) 管连接。客户端访问 `/ws`，Cowboy 调用 `websocket_handler` 接收消息和发送回包。
-- [src/mod/network/](../apps/card_game_server/src/mod/network/) 管第 10 组游戏协议。收到 `1001` 时，`network_handler` 读出服务器时间，返回带时间的 map。`protocol` 负责拆包和封包，`mapping` 按组找模块，`protocol_codec` 负责把正文从二进制转成 map，再把响应 map 转回二进制。
+| 目录 | 职责 | 收到登录或心跳时做什么 |
+| --- | --- | --- |
+| [src/gateway/](../apps/card_game_server/src/gateway/) | HTTP、WS、WSS 接入 | Cowboy 将二进制消息交给 `websocket_handler`，由它收发数据 |
+| [src/protocol/](../apps/card_game_server/src/protocol/) | 游戏包头、按组分发和 Protobuf 编解码 | `mapping` 通过 `Cmd div 100` 选出 handler 和编解码模块 |
+| [src/mod/network/](../apps/card_game_server/src/mod/network/) | 第 10 组网络协议 | `network_handler` 把 1001 交给 `network:heartbeat/0` 读取服务器时间 |
+| [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，验证通过后由 `session_mgr` 登记连接 |
 
-这两个目录里的函数可以由同一个连接进程调用。以后新增卡牌、背包等业务时，参照[业务模块规范](implementation-plan.md#业务模块规范)选择所需的文件和进程。
+客户端请求和进程通知走两条路径。
+
+~~~text
+客户端发 1101 → websocket_handle/2 → protocol → session_handler:handle/3 → session:login/2
+管理器通知顶号 → websocket_info/2 → session:matches_binding/2 → 匹配后发送 1105 并关闭
+~~~
+
+`session_handler` 只导出 `handle/3`，由协议层直接调用。比如 WSS 登录凭据无效时，`session:login/2` 返回 `{error, 'INVALID_TICKET'}`。handler 原样返回这个元组，协议层统一封装成 `1002`，正文为 `#{cmd => 1101, code => 'INVALID_TICKET'}`。这次请求的编号保持不变。只有成功时才会收到 `1101` 和账号 ID。真正接收连接进程监控消息 `DOWN` 的是 `session_mgr`，它实现了 gen_server 的 `handle_info/2` 回调。
+
+例如，想改登录条件，就去看 `session.erl`。想查命令号对应哪个函数，就去看 `session_handler.erl`。这两个模块的函数都由连接进程调用，只有 `session_mgr` 是独立的 gen_server。后续业务沿用[业务模块规范](implementation-plan.md#业务模块规范)。
 
 ### 去哪一个文件找答案
 
@@ -126,14 +140,17 @@ websocket_handle/2
 | 应用依赖谁、从哪里开始运行 | [card_game_server.app.src](../apps/card_game_server/src/card_game_server.app.src) 的 `applications`、`mod` 和 `env` |
 | 启动后最先做什么 | [core/card_game_server_app.erl](../apps/card_game_server/src/core/card_game_server_app.erl) 的 `start/2` |
 | 端口填错了在哪里报错 | [core/card_game_server_config.erl](../apps/card_game_server/src/core/card_game_server_config.erl) 的 `load/0` |
-| WSS 启动前谁检查证书和私钥 | [network/gateway_tls.erl](../apps/card_game_server/src/network/gateway_tls.erl) 的 `validate/2` |
+| WSS 启动前谁检查证书和私钥 | [gateway/gateway_tls.erl](../apps/card_game_server/src/gateway/gateway_tls.erl) 的 `validate/2` |
 | 谁负责启动和管理网关 | [core/card_game_server_sup.erl](../apps/card_game_server/src/core/card_game_server_sup.erl) 的 `init/1` |
-| `/ws` 和 `/health/live` 在哪里注册 | [network/gateway.erl](../apps/card_game_server/src/network/gateway.erl) 的 `child_spec/1` |
-| 谁回复 `live`、`ready` | [network/health_handler.erl](../apps/card_game_server/src/network/health_handler.erl) 的 `init/2` |
-| 谁接收一条游戏消息 | [network/websocket_handler.erl](../apps/card_game_server/src/network/websocket_handler.erl) 的 `websocket_handle/2` |
+| `/ws` 和 `/health/live` 在哪里注册 | [gateway/gateway.erl](../apps/card_game_server/src/gateway/gateway.erl) 的 `child_spec/1` |
+| 谁回复 `live`、`ready` | [gateway/health_handler.erl](../apps/card_game_server/src/gateway/health_handler.erl) 的 `init/2` |
+| 谁接收一条游戏消息 | [gateway/websocket_handler.erl](../apps/card_game_server/src/gateway/websocket_handler.erl) 的 `websocket_handle/2` |
 | 包长怎么算，错误怎么回 | [protocol/protocol.erl](../apps/card_game_server/src/protocol/protocol.erl) 的 `handle_binary/2`、`packet/3`、`error_response/4` |
 | `1001` 为什么交给 `network_handler` | [protocol/mapping.erl](../apps/card_game_server/src/protocol/mapping.erl) 的 `lookup/1` |
-| 时间从哪里来 | [mod/network/network_handler.erl](../apps/card_game_server/src/mod/network/network_handler.erl) 的 `handle/3` |
+| 时间从哪里来 | [mod/network/network.erl](../apps/card_game_server/src/mod/network/network.erl) 的 `heartbeat/0` |
+| 谁处理登录和登出 | [session.erl](../apps/card_game_server/src/mod/session/session.erl) 的 `login/2` 和 `logout/1` |
+| 谁判断账号属于哪条连接 | [session_mgr.erl](../apps/card_game_server/src/mod/session/session_mgr.erl) 的 `handle_call/3` 与 `release/3` |
+| 会话消息在哪里定义 | [proto_11.proto](../apps/card_game_server/proto/proto_11.proto) |
 | 消息结构、错误码在哪里定义 | [proto_10.proto](../apps/card_game_server/proto/proto_10.proto) 和 [common.proto](../apps/card_game_server/proto/common.proto) |
 | 谁把 Erlang map 转成字节 | `src/generated/proto_10_pb.erl`，由 gpb 生成，心跳调用 `encode_msg/2` 和 `decode_msg/2` |
 
@@ -180,7 +197,7 @@ message Proto_1001 {
   }
 }
 
-// 1002 协议错误。无法信任包头时，cmd 和包头中的 RequestId 均为 0。
+// 1002 协议和业务共用的错误响应。无法信任包头时，cmd 和包头中的 RequestId 均为 0。
 message Proto_1002 {
   message Response {
     uint32 cmd = 1;
@@ -199,9 +216,11 @@ message Proto_1002 {
 | 1001 | 服务端发给客户端 | `Proto_1001.Response` | `#{server_time => 1700000000}` |
 | 1002 | 仅服务端发给客户端 | `Proto_1002.Response` | `#{cmd => 1003, code => 'UNKNOWN_COMMAND'}` |
 
+会话组使用同样的包头。`1101` 登录和 `1102` 登出都有 Request 和 Response。登录成功只带 `account_id`，登出成功只发 14 字节包头。`1105` 只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
+
 **同一个命令号怎么分清请求和回答？** 服务端收到客户端的 `1001`，按 `Proto_1001.Request` 解码。客户端收到服务端的 `1001`，按 `Proto_1001.Response` 解码。类型名称不会写入包头。两端都要遵守方向约定，同号消息无法仅凭包头判断发送者原本想编码哪种正文。
 
-**连续问两次时间怎么区分？** 两次都用 `1001`，第一次用 `RequestId = 42`，第二次用 `43`。服务端原样回填。客户端可以用它找到对应的等待项。当前服务端只检查请求 ID 非零，没有保存已用 ID 或做重复请求去重。`0` 留给未来的主动推送，无法关联请求的错误也会用到它。
+**连续问两次时间怎么区分？** 两次都用 `1001`，第一次用 `RequestId = 42`，第二次用 `43`。服务端原样回填。客户端可以用它找到对应的等待项。当前服务端只检查请求 ID 非零，没有保存已用 ID 或做重复请求去重。`0` 用于主动推送，无法关联请求的错误也会用到它。
 
 按功能划分协议号，`1001 div 100 = 10` 决定分组，`1001 rem 100 = 1` 是组内编号。这里增加了 RequestId 并改用 Protobuf 正文，旧 bwgame 客户端无法直接互通。早期开发版使用的 `1/2/3` 号命令也已经停用。
 
@@ -210,10 +229,10 @@ message Proto_1002 {
 回到终端 A 的前三条命令。你写的是文本文件，Erlang 虚拟机执行的是编译得到的 `.beam` 文件。**rebar3** 是本项目用来下载依赖、执行生成器、编译、跑测试和打包的工具。
 
 ~~~text
-手写的 proto/common.proto、proto/proto_10.proto
+手写的 proto/common.proto、proto/proto_10.proto、proto/proto_11.proto
        │  gpb 根据消息定义生成 Erlang 函数
        ▼
-src/generated/common_pb.erl、proto_10_pb.erl     手写的 Erlang 模块
+生成 common_pb、proto_10_pb、proto_11_pb        手写的 Erlang 模块
        └───────────────────┬───────────────────────┘
                            ▼ 编译
                     各模块的 .beam 文件
@@ -249,7 +268,8 @@ bin/card_game_server foreground
       → card_game_server_sup:start_link(Config)
           → OTP 调用 card_game_server_sup:init(Config)
               → gateway:child_spec(Config)
-          → 监督进程根据返回的说明启动 Ranch 网关子树
+          → 监督进程先调用 session_mgr:start_link() 启动会话管理器
+          → 再启动 Ranch 网关子树
               → 监听本机 8080 端口，等待客户端
 ~~~
 
@@ -315,8 +335,8 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 | `tls_certfile`、`tls_keyfile` | WSS 必填，分别指定 PEM 证书链和私钥 | 文件路径字符串，建议使用绝对路径 |
 | `listen_ip` | 默认只在本机监听。手机里的 `127.0.0.1` 指向手机自己 | IPv4 或 IPv6 地址元组 |
 | `listen_port` | 客户端地址里的 `8080` 来自这里 | 整数 0～65535，0 让系统分配端口 |
-| `websocket_idle_timeout` | 长时间没有收到数据时，Cowboy 会结束空闲连接，默认约 60 秒 | 正整数，毫秒 |
-| `websocket_max_message_size` | 默认一个游戏包最多 65536 字节 | 正整数，字节 |
+| `websocket_idle_timeout` | 长时间没有收到数据时，Cowboy 会结束空闲连接，默认约 60 秒 | 1000～86400000 毫秒 |
+| `websocket_max_message_size` | 默认一个游戏包最多 65536 字节 | 529～16777216 字节，含包头 |
 
 如果把端口填成 `65536`，`load/0` 会返回 `{error, {invalid_config, listen_port, 65536}}`。这是程序读配置时就能发现的错误。如果填了合法的 `8080`，但已有别的程序占用它，配置校验会通过，到监听端口时才会遇到 `eaddrinuse`。
 
@@ -329,14 +349,17 @@ start_link(Config) ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
 
 init(Config) ->
+    Sessions = #{id => session_mgr, start => {session_mgr, start_link, []}},
     Listener = gateway:child_spec(Config),
-    {ok, {#{strategy => one_for_one}, [Listener]}}.
+    Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
+    {ok, {Flags, [Sessions, Listener]}}.
 ~~~
 
 1. `?MODULE` 在这里展开为 `card_game_server_sup`。第一个参数让监督进程用这个名字在本节点注册。后面可以通过名字找到它。
 2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init(Config)` 收到的 map。
-3. `Listener` 是一份子进程启动说明，告诉 OTP 如何启动网关子树。`[Listener]` 只有一项，说明顶层监督进程目前只有一个直接子进程。
-4. `one_for_one` 的含义是某个子进程需要重启时，单独重启它。普通客户端关闭连接的影响范围在网关子树里，整个服务会继续监听。
+3. `[Sessions, Listener]` 是两份子进程启动说明。OTP 先启动负责账号登记的 `session_mgr`，然后启动接受连接的网关。
+4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。管理器崩溃会丢失内存登记，因此网关也会重启，旧连接须重新登录。网关单独重启则保留管理器。
+5. 顶层监督进程在 10 秒内最多允许 3 次重启。超过限制时监督进程会退出，避免持续重启。
 
 在终端 B 查看顶层监督进程直接管理了谁。
 
@@ -344,24 +367,25 @@ init(Config) ->
 "$server" eval 'supervisor:which_children(card_game_server_sup).'
 ~~~
 
-实际返回一个元素的列表。下面用 `Pid` 代替每次启动都会变化的进程标识。
+返回两项，下面用变量代替每次启动都会变化的 PID。
 
 ~~~erlang
-[{{ranch_embedded_sup, gateway}, Pid, supervisor, [ranch_embedded_sup]}]
+[{{ranch_embedded_sup, gateway}, GatewayPid, supervisor, [ranch_embedded_sup]},
+ {session_mgr, SessionPid, worker, [session_mgr]}]
 ~~~
 
-从左往右依次是子进程的标识、当前进程 PID、进程类型和模块列表。第三项也是 `supervisor`，说明下面还有一棵由 Ranch 管理的子树。以后连进来十名玩家，顶层这里依然只看到一个网关子树。
+从左往右依次是子进程的标识、当前进程 PID、进程类型和模块列表。网关的类型为 `supervisor`，下面还有一棵由 Ranch 管理的子树。会话管理器为 `worker`，由一个 gen_server 管理所有账号的连接归属。
 
 ## 8. 端口与路由
 
-[网关模块](../apps/card_game_server/src/network/gateway.erl) 的 `child_spec/1` 把上面的配置变成两类信息。Ranch 知道应该在哪个地址和端口接受 TCP 连接，Cowboy 知道该把每个 HTTP 路径交给谁。
+[网关模块](../apps/card_game_server/src/gateway/gateway.erl) 的 `child_spec/1` 把上面的配置变成两类信息。Ranch 知道应该在哪个地址和端口接受 TCP 连接，Cowboy 知道该把每个 HTTP 路径交给谁。
 
 ~~~erlang
 Dispatch = cowboy_router:compile([
     {'_', [
-        {"/health/live", health_handler, <<"live\n">>},
-        {"/health/ready", health_handler, <<"ready\n">>},
-        {"/ws", websocket_handler, WebSocketOptions}
+        {"/health/live", health_handler, live},
+        {"/health/ready", health_handler, ready},
+        {"/ws", websocket_handler, {maps:get(transport, Config), WebSocketOptions}}
     ]}
 ]).
 ~~~
@@ -401,9 +425,9 @@ HTTP/1.1 405 Method Not Allowed
 allow: GET, HEAD
 ~~~
 
-为什么同一个地址有两种结果？请求都匹配到 `/health/live`，Cowboy 都会调用 [健康检查模块](../apps/card_game_server/src/network/health_handler.erl) 的 `init(Req, <<"live\n">>)`。函数接下来用 `cowboy_req:method(Req)` 判断方法。GET 返回文本，HEAD 只返回响应头，其他方法返回 405。
+为什么同一个地址有两种结果？请求都匹配到 `/health/live`，Cowboy 都会调用 [健康检查模块](../apps/card_game_server/src/gateway/health_handler.erl) 的 `init(Req, live)`。函数接下来用 `cowboy_req:method(Req)` 判断方法。GET 返回文本，HEAD 只返回响应头，其他方法返回 405。
 
-`/health/ready` 复用同一个模块，只把第二个参数换成 `<<"ready\n">>`。目前两个端点都只探测 HTTP 接入能力，访问它们不会经过 Protobuf、心跳或数据库。
+`/health/ready` 复用同一个模块，第二个参数换成 `ready`。它调用 `session_mgr:ready/0`，给管理器 200 毫秒回复。正常返回 HTTP 200 和 `ready`，管理器缺失或超时返回 HTTP 503 和 `not ready`。例如管理器被挂起，HTTP 仍能接收请求，live 返回 200，ready 返回 503。两个端点都不调用账号验证器。
 
 ## 10. WebSocket 握手
 
@@ -433,13 +457,20 @@ HTTP/1.1 101 Switching Protocols
 Sec-WebSocket-Protocol: card-game.v2
 ~~~
 
-在 [WebSocket 模块](../apps/card_game_server/src/network/websocket_handler.erl) 的 `init/2` 中，`Offered` 是客户端提供的子协议列表。`lists:member(?SUBPROTOCOL, Offered)` 为真时，处理器写入选中的响应头，再返回下面这个元组。
+在 [WebSocket 模块](../apps/card_game_server/src/gateway/websocket_handler.erl) 的 `init/2` 中，`Offered` 是客户端提供的子协议列表。`lists:member(?SUBPROTOCOL, Offered)` 为真时，处理器写入选中的响应头，再返回下面这个元组。
 
 ~~~erlang
-{cowboy_websocket, UpgradeReq, #{}, Options}
+{cowboy_websocket, UpgradeReq, #{transport => Transport}, Options}
 ~~~
 
-四个元素依次告诉 Cowboy 切换到 WebSocket、使用带响应头的请求对象、连接初始状态为空 map、应用这条路由提供的限制。`Options` 带有 `idle_timeout` 和 `max_frame_size`。合法握手完成后，连接保持打开。
+第三项是业务状态，传输方式来自网关监听配置。第四项 `Options` 带有 `idle_timeout` 和 `max_frame_size`，由 Cowboy 使用。升级完成后，Cowboy 调用连接处理器的 `websocket_init/1`。
+
+~~~erlang
+websocket_init(State) ->
+    {[], session:connected(State)}.
+~~~
+
+`[]` 表示现在不用发包。`session:connected/1` 将阶段设为 `connected`，用 `connected_at` 记录单调时钟的毫秒数，适合计算经过的时间。心跳里给客户端看的时间仍然用 Unix 秒。
 
 试试用普通 HTTP 访问同一路径，观察一次失败。
 
@@ -451,7 +482,7 @@ curl -i http://127.0.0.1:8080/ws
 
 ## 11. 跟着请求走进 Erlang
 
-下面把第 3 节的 `1001` 请求逐步代入真实源码。第一次读时，只需要跟住四个值，`Cmd = 1001`、`RequestId = 42`、`Body = <<>>`、`State = #{}`。
+下面把第 3 节的 `1001` 请求逐步代入真实源码。第一次读时，只需要跟住四个值，`Cmd = 1001`、`RequestId = 42`、`Body = <<>>`、`State` 中的 `phase = connected`。
 
 ### 第一步，客户端发送字节
 
@@ -459,17 +490,21 @@ curl -i http://127.0.0.1:8080/ws
 
 ### 第二步，Cowboy 调用 WebSocket 回调
 
-Cowboy 处理 WebSocket 帧。即使一条消息被拆成多个分片，项目收到的是合并好的二进制消息。进入的代码在 [websocket_handle/2](../apps/card_game_server/src/network/websocket_handler.erl)。
+Cowboy 处理 WebSocket 帧。即使一条消息被拆成多个分片，项目收到的是合并好的二进制消息。进入的代码在 [websocket_handle/2](../apps/card_game_server/src/gateway/websocket_handler.erl)。
 
 ~~~erlang
 websocket_handle({binary, Data}, State) ->
-    {Response, NewState} = protocol:handle_binary(Data, State),
-    {[{binary, Response}], NewState};
+    case protocol:handle_binary(Data, State) of
+        {Response, NewState} ->
+            {[{binary, Response}], NewState};
+        {close, Response, NewState} ->
+            {[{binary, Response}, {close, 1011, <<"Session unavailable">>}], NewState}
+    end;
 ~~~
 
-这里 `Data` 是那 14 个字节，`State` 是握手时的 `#{}`。第一行函数调用要等协议模块处理完才返回。最后一行把“请发一条二进制消息”和“下次用这份连接状态”一起交给 Cowboy。
+这里 `Data` 是那 14 个字节，`State` 是 `websocket_init/1` 返回的连接状态。心跳走第一个分支，把回包和下一次要用的连接状态一起交给 Cowboy。第二个分支用于会话操作结果不确定的情况。Cowboy 先发错误包，再关闭连接。
 
-同一文件里的 `websocket_info/2` 处理的是发到连接进程邮箱的 Erlang 消息。例如其他进程发来一条通知，就会走这个入口。当前实现直接保留状态，返回空动作列表，尚未转成游戏推送。
+同一文件里的 `websocket_info/2` 处理的是发到连接进程邮箱的 Erlang 消息。收到顶号通知时，它调用 `session:matches_binding/2` 核对引用，匹配时发送推送并关闭连接。过期通知和无关消息都被忽略。
 
 ### 第三步，用模式匹配拆包
 
@@ -501,7 +536,7 @@ handle_binary(_, State) ->
 {ok, network_handler, proto_10_pb}
 ~~~
 
-`1001 div 100` 得到 `10`。返回值中的 `network_handler` 负责业务，`proto_10_pb` 是这一组的 gpb 生成模块。换成 `1002` 和 `1003` 查到的组也一样。映射表只登记组，组内有哪些消息由 `.proto` 定义。
+`1001 div 100` 得到 `10`。返回值中的 `network_handler` 负责组内路由，`proto_10_pb` 是这一组的 gpb 生成模块。换成 `1002` 和 `1003` 查到的组也一样。映射表只登记组，组内有哪些消息由 `.proto` 定义。
 
 ### 第五步，解码后交给业务模块
 
@@ -511,7 +546,7 @@ handle_binary(_, State) ->
     maybe
         {ok, Handler, Codec} ?= mapping:lookup(Cmd),
         {ok, Request} ?= protocol_codec:decode_request(Codec, Cmd, Body),
-        %% 业务只接收和返回 map。任一步返回 {error, Code} 都会跳到 else，保留原状态。
+        %% handler 组装成功响应或直接返回错误。任一步返回 {error, Code} 都会跳到 else，保留原状态。
         {reply, Reply, NewState} ?= Handler:handle(Cmd, Request, State),
         Response = protocol_codec:encode_response(Codec, Cmd, Reply),
         {packet(Cmd, RequestId, Response), NewState}
@@ -524,11 +559,21 @@ handle_binary(_, State) ->
 
 [protocol_codec.erl](../apps/card_game_server/src/protocol/protocol_codec.erl) 用 Cmd 拼出 `card_game.Proto_1001.Request`，让 gpb 生成的 `fqbin_to_msg_name/1` 查出对应类型。心跳的 `<<>>` 解出 `#{}`。即使正常请求为空，仍然要解码，才能识别缺少字段值的 `<<8>>`。
 
-实际调用相当于 `network_handler:handle(1001, #{}, #{})`。第二个参数是本次请求，第三个参数是上一次回调留下的连接状态。这里二者恰好都是空 map。[network_handler.erl](../apps/card_game_server/src/mod/network/network_handler.erl) 的心跳逻辑只有两行。
+实际调用相当于 `network_handler:handle(1001, #{}, State)`。第二个参数是空的心跳请求，第三个参数是上一次回调留下的连接状态。[network_handler.erl](../apps/card_game_server/src/mod/network/network_handler.erl) 把命令转交给 [network.erl](../apps/card_game_server/src/mod/network/network.erl)。
 
 ~~~erlang
 handle(1001, #{}, State) ->
-    {reply, #{server_time => erlang:system_time(second)}, State};
+    case network:heartbeat() of
+        {ok, Time} ->
+            {reply, #{server_time => Time}, State}
+    end;
+~~~
+
+在 `network.erl` 中，心跳函数只需要读取服务器时间。
+
+~~~erlang
+heartbeat() ->
+    {ok, erlang:system_time(second)}.
 ~~~
 
 `reply` 表示需要回包，第二项是要返回的数据，第三项交给下一次回调。`protocol_codec` 按同一个命令号查 `card_game.Proto_1001.Response` 并编码。整个过程都在连接进程中完成。
@@ -579,7 +624,7 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | --- | --- | --- |
 | `"$server" ping` | Erlang 节点 | 管理脚本可以联系到运行中的节点 |
 | WebSocket Ping/Pong 控制帧 | Cowboy | WebSocket 层能够处理控制帧 |
-| `1001` 游戏心跳 | `network_handler:handle/3` | 游戏包成功经过校验、映射、解码、业务处理和回包 |
+| `1001` 游戏心跳 | `network_handler:handle/3` → `network:heartbeat/0` | 游戏包成功经过校验、映射、解码、业务处理和回包 |
 
 当前客户端按测试顺序发消息，服务端收到 `1001` 才回答。代码中还没有定时发送游戏心跳的循环，也没有按心跳次数判断玩家是否在线。
 
@@ -603,7 +648,7 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 
 ### 用错误定位代码走到了哪里
 
-以下按实际检查顺序排列。每一行都通过 `Proto_1002.Response` 返回，连接仍可继续使用。错误码定义在 [common.proto](../apps/card_game_server/proto/common.proto)。
+以下按实际检查顺序排列。每一行都通过 `Proto_1002.Response` 返回。错误码 11 会触发断开，其余错误允许继续使用连接。错误码定义在 [common.proto](../apps/card_game_server/proto/common.proto)。
 
 | 尝试发送什么 | 在哪里停下 | 错误码 | 返回的 RequestId |
 | --- | --- | --- | --- |
@@ -613,6 +658,12 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | 命令号 1003，组存在但命令没注册 | `protocol_codec:decode_request/3` | `UNKNOWN_COMMAND = 4` | 原值 |
 | 客户端发送仅供服务端发送的 1002 | `protocol_codec:decode_request/3` | `INVALID_DIRECTION = 5` | 原值 |
 | 心跳正文只带 `08`，缺少后面的字段值 | `decode_msg/2` | `MALFORMED_MESSAGE = 2` | 原值 |
+| 连接未登录就发送 1102 | `session:logout/1` | `INVALID_STATE = 7` | 原值 |
+| WSS 登录凭据无效 | `session:login/2` | `INVALID_TICKET = 8` | 原值 |
+| WS 连接尝试登录 | `session:login/2` | `WSS_REQUIRED = 9` | 原值 |
+| WSS 验证器缺失、异常、超时或登记已取消 | `session:login/2` | `AUTH_UNAVAILABLE = 10` | 原值 |
+| 登录登记已提交但结果未知，或登出无法确认 | `session_mgr` | `SESSION_UNAVAILABLE = 11` | 原值 |
+| 业务返回了非法错误码 | `protocol:checked_error_code/2` | `INTERNAL_ERROR = 12` | 原值 |
 
 包头不可信时，服务端把原命令号和请求 ID 都置零。第 1 节的短包回包末尾只有 `10 01`，表示字段 2 的值为 1。字段 1 的值为默认值 0，编码时省略了它。另一个有趣的对照是 `08 07`，它构成一个完整的未知字段，当前解码器会忽略它，心跳照常成功。
 
@@ -624,6 +675,7 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | HTTP 400，提示 `Expected WebSocket subprotocol card-game.v2` | 升级 WebSocket 之前 | 客户端创建连接时有没有声明子协议 |
 | WebSocket 关闭码 1003 | 已连接，发了文本消息 | 有没有把十六进制字符串先转换成字节 |
 | WebSocket 关闭码 1009 | 消息超过配置上限 | 整条二进制消息是否大于默认 65536 字节 |
+| WebSocket 关闭码 1011 | 会话结果不确定 | 清除本地登录状态，重连并重新登录 |
 
 HTTP 状态码、WebSocket 关闭码、游戏命令号和 Protobuf 中的错误码分别属于不同层。先确认自己看到的是哪一种数字，就知道先看哪段代码。
 
@@ -726,6 +778,25 @@ B 1001 -> 1001 42n
 
 服务端分别把结果交回各自连接的 Cowboy 回调。它无需拿 `42` 在所有玩家中查找接收者。**连接决定回给谁，Cmd 决定做什么，RequestId 帮助客户端认出是哪次提问。**
 
+### 实验四，两个客户端登录同一账号
+
+在项目根目录运行 `rebar3 ct`。[session_SUITE.erl](../apps/card_game_server/test/session_SUITE.erl) 生成临时证书，用随机端口启动本机 WSS 服务。它只在测试期间提供两个合成账号，随后运行 [session_smoke.mjs](../scripts/session_smoke.mjs)。正式包缺少验证器时，合法格式的 WSS 登录请求会得到 `AUTH_UNAVAILABLE`。普通 WS 上登录会得到 `WSS_REQUIRED`。
+
+假设 A 已登录账号 101，B 也想登录这个账号。
+
+1. A 的连接状态包含 `phase => authenticated`、`account_id => 101` 和 `binding_ref => RefA`。管理器记着 `101 => {PidA, RefA}`。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
+2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后调用 `session_mgr:bind(101)`。
+3. 管理器串行处理登记。账号 101 换成 `{PidB, RefB}`，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
+4. A 的 [websocket_info/2](../apps/card_game_server/src/gateway/websocket_handler.erl) 调用 `session:matches_binding/2` 核对引用，匹配时由网关发出游戏推送 `1105`，请求编号为 0。接着用 WebSocket 关闭码 `4001` 结束连接。即使 A 还来得及发送登出，管理器也会拒绝旧的 PID 和引用，B 仍然可以正常登出。
+5. B 发 `1102`，管理器解除登记。B 回到 `connected`，可以沿用同一条连接再次登录。若连接进程异常退出，管理器会收到 `DOWN`，也能清理登记。
+
+**如果 B 等不到登录结果，A 会被顶掉吗？** 关键在于管理器是否已经提交登记。B 最多等 1 秒，超时后尝试取消。管理器和 B 通过同一个原子变量争取提交或取消的权利，只有一方能成功。
+
+- B 先取消，管理器后来取到请求也不会替换 A。B 收到错误码 10，可以稍后在同一连接重试。
+- 管理器先提交，A 可能已经收到顶号通知。这时 B 等不到结果会收到错误码 11，连接按 1011 关闭。管理器通过进程监控清理 B 的登记。登出超时也按 11 处理。
+
+当前断线后立即清理会话。用户重新连接时需要再次登录。
+
 ## 15. 停止服务
 
 在终端 B 运行下面的命令，终端 A 的前台服务会退出。
@@ -744,6 +815,6 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 1. **想把本地端口改成 9000，去哪里改？** 在 [sys.config](../config/sys.config) 的 `card_game_server` 配置里覆盖 `listen_port`，重新打包并启动，客户端地址也要改成 9000。
 2. **想知道某个协议为什么没有进入业务函数，先看哪里？** 先看有没有握手成功、是否收到 `1002`。如果原因为 `UNKNOWN_COMMAND`，先查 `.proto` 是否定义并编译了该命令，再查对应组的 `handle/3` 有没有匹配这条命令。如果原因为 `MALFORMED_MESSAGE`，查客户端发出的正文和 `.proto` 定义是否一致。
-3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 子句、同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
+3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 路由，在 `network.erl` 实现对应业务函数，同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
 
-当前交付覆盖应用启停、配置检查、WS/WSS 网关与连接管理、分组路由、心跳和错误回包。**下一步要解决的是怎样让一条连接拥有经过验证的玩家身份。** 账号认证、会话和重连、角色进程、MySQL 持久化、实际卡牌玩法都在后续范围，详见[实施计划](implementation-plan.md)。
+当前可以用合成账号完成登录、登出、重复登录接管。**下一步是从已登录的账号查询角色列表和创建角色。** 角色进程、断线恢复、真实账号认证、MySQL 持久化和卡牌玩法见[实施计划](implementation-plan.md)。
