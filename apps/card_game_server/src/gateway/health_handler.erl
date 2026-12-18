@@ -20,7 +20,7 @@ init(Req, Check) ->
 health(live) ->
     {200, <<"live\n">>};
 health(ready) ->
-    case session_mgr:ready() of
+    case session_mgr:ready() andalso role_mgr:ready() andalso role_sup:ready() of
         true -> {200, <<"ready\n">>};
         false -> {503, <<"not ready\n">>}
     end.

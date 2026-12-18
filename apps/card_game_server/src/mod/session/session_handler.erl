@@ -8,8 +8,8 @@
 handle(1101, Request, State) ->
     Ticket = maps:get(ticket, Request, <<>>),
     case session:login(Ticket, State) of
-        {ok, AccountId, NewState} ->
-            {reply, #{account_id => AccountId}, NewState};
+        {ok, RoleId, NewState} ->
+            {reply, #{role_id => RoleId}, NewState};
         {error, Code} ->
             {error, Code}
     end;

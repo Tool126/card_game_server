@@ -1,14 +1,14 @@
 # 从启动到第一条心跳，读懂卡牌游戏服务端
 
-**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、登出和顶号。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。正式账号系统、角色、数据库和卡牌对局还没有接入。
+**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、登出和顶号。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。角色进程已能在服内独立启动。正式账号系统、数据库和卡牌对局还没有接入。
 
-假设你要写游戏的启动界面。界面上有三行字，当前代码能让前两行亮起来。
+假设你要写游戏的启动界面。界面上有三行字，默认服务能让前两行亮起来。
 
 | 界面想显示什么 | 客户端需要看到什么 | 当前结果 |
 | --- | --- | --- |
 | 已连接 | WebSocket 握手成功，双方选定 `card-game.v2` | 能做到 |
 | 服务器时间 | 发送 `1001`，读出响应里的 `server_time` | 能做到 |
-| 登录成功 | 服务端验证凭据，返回账号 ID | 测试环境可用，角色功能待接入 |
+| 登录成功 | 发送 `1101`，收到角色 ID | 测试环境可用，首次自动建角，随后绑定会话 |
 
 整篇跟着同一条请求走。客户端问“现在几点了”，用 `1001` 表示要做的事，用 `42` 标记这一次提问。等响应回来，我们要知道谁收到了问题、哪行 Erlang 取了时间、客户端怎么认出这是给自己的回答。
 
@@ -90,7 +90,9 @@ TCP 在这里提供按顺序传输的字节流。WebSocket 让双方在一条连
 ~~~text
 运行中的进程关系（简化）
 card_game_server_sup                 顶层监督进程
+├── role_mgr                        按角色 ID 保存的内存记录
 ├── session_mgr                     所有连接共享的账号登记
+├── role_sup                        按 ID 监督角色进程，刚启动时没有子进程
 └── Ranch 网关监督子树
     ├── 监听与接收连接的进程
     ├── 客户端 A 的连接处理进程       自己的 State
@@ -107,16 +109,17 @@ websocket_handle/2
         └── packet/3
 ~~~
 
-`handle/3` 的 `3` 表示它接收三个参数。`State` 是连接处理器交给下一次回调的数据。每条连接独立保存传输方式、建立时间和阶段。心跳保持这份状态不变。登录后才会加上账号 ID 和绑定引用。
+`handle/3` 的 `3` 表示它接收三个参数。`State` 是连接处理器交给下一次回调的数据。每条连接独立保存传输方式、建立时间和阶段。心跳保持这份状态不变。登录后才会加上角色 ID 和绑定引用。
 
 ### 网关、协议和业务怎么分工
 
-| 目录 | 职责 | 收到登录或心跳时做什么 |
+| 目录 | 职责 | 处理请求时做什么 |
 | --- | --- | --- |
 | [src/gateway/](../apps/card_game_server/src/gateway/) | HTTP、WS、WSS 接入 | Cowboy 将二进制消息交给 `websocket_handler`，由它收发数据 |
 | [src/protocol/](../apps/card_game_server/src/protocol/) | 游戏包头、按组分发和 Protobuf 编解码 | `mapping` 通过 `Cmd div 100` 选出 handler 和编解码模块 |
 | [src/mod/network/](../apps/card_game_server/src/mod/network/) | 第 10 组网络协议 | `network_handler` 把 1001 交给 `network:heartbeat/0` 读取服务器时间 |
-| [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，验证通过后由 `session_mgr` 登记连接 |
+| [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，首次自动建角，再由 `session_mgr` 登记连接 |
+| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 保存角色记录，`role_sup` 按需为每个 ID 启动一个 `role` |
 
 客户端请求和进程通知走两条路径。
 
@@ -125,9 +128,9 @@ websocket_handle/2
 管理器通知顶号 → websocket_info/2 → session:matches_binding/2 → 匹配后发送 1105 并关闭
 ~~~
 
-`session_handler` 只导出 `handle/3`，由协议层直接调用。比如 WSS 登录凭据无效时，`session:login/2` 返回 `{error, 'INVALID_TICKET'}`。handler 原样返回这个元组，协议层统一封装成 `1002`，正文为 `#{cmd => 1101, code => 'INVALID_TICKET'}`。这次请求的编号保持不变。只有成功时才会收到 `1101` 和账号 ID。真正接收连接进程监控消息 `DOWN` 的是 `session_mgr`，它实现了 gen_server 的 `handle_info/2` 回调。
+`session_handler` 只导出 `handle/3`，由协议层直接调用。比如 WSS 登录凭据无效时，`session:login/2` 返回 `{error, 'INVALID_TICKET'}`。handler 原样返回这个元组，协议层统一封装成 `1002`，正文为 `#{cmd => 1101, code => 'INVALID_TICKET'}`。这次请求的编号保持不变。只有成功时才会收到 `1101` 和角色 ID。真正接收连接进程监控消息 `DOWN` 的是 `session_mgr`，它实现了 gen_server 的 `handle_info/2` 回调。
 
-例如，想改登录条件，就去看 `session.erl`。想查命令号对应哪个函数，就去看 `session_handler.erl`。这两个模块的函数都由连接进程调用，只有 `session_mgr` 是独立的 gen_server。后续业务沿用[业务模块规范](implementation-plan.md#业务模块规范)。
+例如，想改登录条件，就去看 `session.erl`。想查命令号对应哪个函数，就去看 `session_handler.erl`。这两个模块的函数都由连接进程调用。会话模块里的 `session_mgr` 是独立的 gen_server。后续业务沿用[业务模块规范](implementation-plan.md#业务模块规范)。
 
 ### 去哪一个文件找答案
 
@@ -216,7 +219,7 @@ message Proto_1002 {
 | 1001 | 服务端发给客户端 | `Proto_1001.Response` | `#{server_time => 1700000000}` |
 | 1002 | 仅服务端发给客户端 | `Proto_1002.Response` | `#{cmd => 1003, code => 'UNKNOWN_COMMAND'}` |
 
-会话组使用同样的包头。`1101` 登录和 `1102` 登出都有 Request 和 Response。登录成功只带 `account_id`，登出成功只发 14 字节包头。`1105` 只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
+会话组使用同样的包头。`1101` 登录和 `1102` 登出都有 Request 和 Response。登录成功只带字段号 2 的 `role_id`。登出成功只发 14 字节包头。`1105` 只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
 
 **同一个命令号怎么分清请求和回答？** 服务端收到客户端的 `1001`，按 `Proto_1001.Request` 解码。客户端收到服务端的 `1001`，按 `Proto_1001.Response` 解码。类型名称不会写入包头。两端都要遵守方向约定，同号消息无法仅凭包头判断发送者原本想编码哪种正文。
 
@@ -268,7 +271,9 @@ bin/card_game_server foreground
       → card_game_server_sup:start_link(Config)
           → OTP 调用 card_game_server_sup:init(Config)
               → gateway:child_spec(Config)
-          → 监督进程先调用 session_mgr:start_link() 启动会话管理器
+          → role_mgr:start_link() 启动角色数据管理器
+          → session_mgr:start_link() 启动会话管理器
+          → role_sup:start_link() 启动角色监督进程
           → 再启动 Ranch 网关子树
               → 监听本机 8080 端口，等待客户端
 ~~~
@@ -349,16 +354,19 @@ start_link(Config) ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
 
 init(Config) ->
+    Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
     Sessions = #{id => session_mgr, start => {session_mgr, start_link, []}},
+    RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
+        type => supervisor, shutdown => infinity},
     Listener = gateway:child_spec(Config),
     Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
-    {ok, {Flags, [Sessions, Listener]}}.
+    {ok, {Flags, [Roles, Sessions, RoleSup, Listener]}}.
 ~~~
 
 1. `?MODULE` 在这里展开为 `card_game_server_sup`。第一个参数让监督进程用这个名字在本节点注册。后面可以通过名字找到它。
 2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init(Config)` 收到的 map。
-3. `[Sessions, Listener]` 是两份子进程启动说明。OTP 先启动负责账号登记的 `session_mgr`，然后启动接受连接的网关。
-4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。管理器崩溃会丢失内存登记，因此网关也会重启，旧连接须重新登录。网关单独重启则保留管理器。
+3. 列表中有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。
+4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，则内存记录丢失，后面三个也会重启。
 5. 顶层监督进程在 10 秒内最多允许 3 次重启。超过限制时监督进程会退出，避免持续重启。
 
 在终端 B 查看顶层监督进程直接管理了谁。
@@ -367,11 +375,13 @@ init(Config) ->
 "$server" eval 'supervisor:which_children(card_game_server_sup).'
 ~~~
 
-返回两项，下面用变量代替每次启动都会变化的 PID。
+返回四项，下面用变量代替每次启动都会变化的 PID。
 
 ~~~erlang
 [{{ranch_embedded_sup, gateway}, GatewayPid, supervisor, [ranch_embedded_sup]},
- {session_mgr, SessionPid, worker, [session_mgr]}]
+ {role_sup, RoleSupPid, supervisor, [role_sup]},
+ {session_mgr, SessionPid, worker, [session_mgr]},
+ {role_mgr, RoleMgrPid, worker, [role_mgr]}]
 ~~~
 
 从左往右依次是子进程的标识、当前进程 PID、进程类型和模块列表。网关的类型为 `supervisor`，下面还有一棵由 Ranch 管理的子树。会话管理器为 `worker`，由一个 gen_server 管理所有账号的连接归属。
@@ -427,7 +437,7 @@ allow: GET, HEAD
 
 为什么同一个地址有两种结果？请求都匹配到 `/health/live`，Cowboy 都会调用 [健康检查模块](../apps/card_game_server/src/gateway/health_handler.erl) 的 `init(Req, live)`。函数接下来用 `cowboy_req:method(Req)` 判断方法。GET 返回文本，HEAD 只返回响应头，其他方法返回 405。
 
-`/health/ready` 复用同一个模块，第二个参数换成 `ready`。它调用 `session_mgr:ready/0`，给管理器 200 毫秒回复。正常返回 HTTP 200 和 `ready`，管理器缺失或超时返回 HTTP 503 和 `not ready`。例如管理器被挂起，HTTP 仍能接收请求，live 返回 200，ready 返回 503。两个端点都不调用账号验证器。
+`/health/ready` 复用同一个模块，第二个参数换成 `ready`。它依次调用 `session_mgr:ready/0`、`role_mgr:ready/0` 和 `role_sup:ready/0`，每项最多等 200 毫秒。全部正常返回 HTTP 200 和 `ready`，任一缺失或超时返回 HTTP 503 和 `not ready`。例如管理器被挂起，HTTP 仍能接收请求，live 返回 200，ready 返回 503。两个端点都不调用账号验证器。
 
 ## 10. WebSocket 握手
 
@@ -659,11 +669,12 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | 客户端发送仅供服务端发送的 1002 | `protocol_codec:decode_request/3` | `INVALID_DIRECTION = 5` | 原值 |
 | 心跳正文只带 `08`，缺少后面的字段值 | `decode_msg/2` | `MALFORMED_MESSAGE = 2` | 原值 |
 | 连接未登录就发送 1102 | `session:logout/1` | `INVALID_STATE = 7` | 原值 |
-| WSS 登录凭据无效 | `session:login/2` | `INVALID_TICKET = 8` | 原值 |
+| WSS 登录凭据无效 | `session` 内部的 `verify/1` | `INVALID_TICKET = 8` | 原值 |
 | WS 连接尝试登录 | `session:login/2` | `WSS_REQUIRED = 9` | 原值 |
 | WSS 验证器缺失、异常、超时或登记已取消 | `session:login/2` | `AUTH_UNAVAILABLE = 10` | 原值 |
 | 登录登记已提交但结果未知，或登出无法确认 | `session_mgr` | `SESSION_UNAVAILABLE = 11` | 原值 |
 | 业务返回了非法错误码 | `protocol:checked_error_code/2` | `INTERNAL_ERROR = 12` | 原值 |
+| 登录时角色管理器不可用 | `role_mgr:ensure_role/1` | `ROLE_UNAVAILABLE = 15` | 原值 |
 
 包头不可信时，服务端把原命令号和请求 ID 都置零。第 1 节的短包回包末尾只有 `10 01`，表示字段 2 的值为 1。字段 1 的值为默认值 0，编码时省略了它。另一个有趣的对照是 `08 07`，它构成一个完整的未知字段，当前解码器会忽略它，心跳照常成功。
 
@@ -780,12 +791,24 @@ B 1001 -> 1001 42n
 
 ### 实验四，两个客户端登录同一账号
 
-在项目根目录运行 `rebar3 ct`。[session_SUITE.erl](../apps/card_game_server/test/session_SUITE.erl) 生成临时证书，用随机端口启动本机 WSS 服务。它只在测试期间提供两个合成账号，随后运行 [session_smoke.mjs](../scripts/session_smoke.mjs)。正式包缺少验证器时，合法格式的 WSS 登录请求会得到 `AUTH_UNAVAILABLE`。普通 WS 上登录会得到 `WSS_REQUIRED`。
+在项目根目录运行 `rebar3 ct`。[session_SUITE.erl](../apps/card_game_server/test/session_SUITE.erl) 生成临时证书，用随机端口启动本机 WSS 服务。它只在测试期间提供三个合成账号，随后运行 [session_smoke.mjs](../scripts/session_smoke.mjs)。正式包缺少验证器时，合法格式的 WSS 登录请求会得到 `AUTH_UNAVAILABLE`。普通 WS 上登录会得到 `WSS_REQUIRED`。
+
+A 和 B 先分别用测试凭据登录角色 101 和 102。新老玩家都发 `1101`。以 A 为例，服务端依次执行以下操作。
+
+~~~text
+session:login/2
+  → verify(Ticket)                验证凭据，得到 {ok, 101}
+  → role_mgr:ensure_role(101)     没有记录就创建，已有记录保持原样
+  → session_mgr:bind(101)         把当前连接登记为 101 的持有者
+  → 返回 1101                     客户端读到 role_id = 101
+~~~
+
+脚本最后让 B 和 C 同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。两条连接都能收到登录成功，随后先完成绑定的连接会收到顶号通知，只有最后一条仍然在线。
 
 假设 A 已登录账号 101，B 也想登录这个账号。
 
-1. A 的连接状态包含 `phase => authenticated`、`account_id => 101` 和 `binding_ref => RefA`。管理器记着 `101 => {PidA, RefA}`。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
-2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后调用 `session_mgr:bind(101)`。
+1. A 的连接状态包含 `phase => authenticated`、`role_id => 101` 和 `binding_ref => RefA`。管理器在 `bindings` 中记着 `101 => {PidA, RefA}`。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
+2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后先用 `role_mgr:ensure_role(101)` 确认角色数据，再调用 `session_mgr:bind(101)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
 3. 管理器串行处理登记。账号 101 换成 `{PidB, RefB}`，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
 4. A 的 [websocket_info/2](../apps/card_game_server/src/gateway/websocket_handler.erl) 调用 `session:matches_binding/2` 核对引用，匹配时由网关发出游戏推送 `1105`，请求编号为 0。接着用 WebSocket 关闭码 `4001` 结束连接。即使 A 还来得及发送登出，管理器也会拒绝旧的 PID 和引用，B 仍然可以正常登出。
 5. B 发 `1102`，管理器解除登记。B 回到 `connected`，可以沿用同一条连接再次登录。若连接进程异常退出，管理器会收到 `DOWN`，也能清理登记。
@@ -796,6 +819,27 @@ B 1001 -> 1001 42n
 - 管理器先提交，A 可能已经收到顶号通知。这时 B 等不到结果会收到错误码 11，连接按 1011 关闭。管理器通过进程监控清理 B 的登记。登出超时也按 11 处理。
 
 当前断线后立即清理会话。用户重新连接时需要再次登录。
+
+### 实验五，分清角色记录和角色进程
+
+下面的命令在独立的本地虚拟机中演示服内接口，用合成 ID 模拟已经验证的账号。它使用发行包中的模块，结束后数据随虚拟机释放。
+
+~~~sh
+erl -noshell -pa _build/prod/rel/card_game_server/lib/*/ebin -eval '
+    {ok, _} = role_mgr:start_link(),
+    {ok, _} = role_sup:start_link(),
+    ok = role_mgr:ensure_role(101),
+    [] = supervisor:which_children(role_sup),
+    {ok, Pid} = role_sup:start_role(101),
+    {error, {already_started, Pid}} = role_sup:start_role(101),
+    {ok, #{role_id := 101} = Data} = role:get_info(Pid),
+    io:format("~p~n", [Data]),
+    ok = role:stop(Pid),
+    {ok, Data} = role_mgr:load(101),
+    halt().'
+~~~
+
+`role_mgr:ensure_role(101)` 在角色不存在时写入一份记录。你会看到名字 `<<"Player101">>`、等级 1、经验 0 和创建时间。`role_sup:start_role(101)` 才启动运行中的角色，同一 ID 不能启动第二个。停止这个 PID 后，原记录仍能读到。当前 `1101` 已确认角色记录并绑定会话，启动独立角色进程留到批次 6。
 
 ## 15. 停止服务
 
@@ -817,4 +861,4 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 2. **想知道某个协议为什么没有进入业务函数，先看哪里？** 先看有没有握手成功、是否收到 `1002`。如果原因为 `UNKNOWN_COMMAND`，先查 `.proto` 是否定义并编译了该命令，再查对应组的 `handle/3` 有没有匹配这条命令。如果原因为 `MALFORMED_MESSAGE`，查客户端发出的正文和 `.proto` 定义是否一致。
 3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 路由，在 `network.erl` 实现对应业务函数，同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
 
-当前可以用合成账号完成登录、登出、重复登录接管。**下一步是从已登录的账号查询角色列表和创建角色。** 角色进程、断线恢复、真实账号认证、MySQL 持久化和卡牌玩法见[实施计划](implementation-plan.md)。
+当前可以用合成账号完成首次登录自动建角、登出和重复登录接管，还可以在服内启动和读取角色。**下一步是登录时加载该账号唯一的角色，并把角色和会话绑定。** 详见[实施计划](implementation-plan.md)。

@@ -2,18 +2,18 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
-account_id_bounds_test() ->
+role_id_bounds_test() ->
     {ok, Manager} = session_mgr:start_link(),
     try
         Max = 16#FFFFFFFFFFFFFFFF,
-        lists:foreach(fun(Id) ->
-            Ref = session_mgr:bind(Id),
+        lists:foreach(fun(RoleId) ->
+            Ref = session_mgr:bind(RoleId),
             ?assert(is_reference(Ref)),
             ?assertEqual(ok, session_mgr:logout(Ref))
         end, [1, Max]),
         ?assertEqual({error, bad_request}, session_mgr:bind(0)),
         ?assertEqual({error, bad_request}, session_mgr:bind(Max + 1)),
-        ?assertEqual(#{accounts => #{}, monitors => #{}}, sys:get_state(Manager))
+        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Manager))
     after
         gen_server:stop(Manager)
     end.
@@ -54,11 +54,11 @@ takeover_ignores_old_connection_cleanup_test() ->
         ?assertEqual(stale, session_mgr:logout(NewRef)),
         session_mgr:disconnect(OldRef),
         Manager ! {'DOWN', OldRef, process, self(), normal},
-        ?assertEqual(#{accounts => #{7001 => {NewPid, NewRef}}, monitors => #{NewRef => 7001}},
+        ?assertEqual(#{bindings => #{7001 => {NewPid, NewRef}}, monitors => #{NewRef => 7001}},
             sys:get_state(Manager)),
         NewPid ! logout,
         receive {logout, NewPid, Result} -> ?assertEqual(ok, Result) after 1000 -> error(logout_timeout) end,
-        ?assertEqual(#{accounts => #{}, monitors => #{}}, sys:get_state(Manager))
+        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Manager))
     after
         NewPid ! logout,
         gen_server:stop(Manager)
@@ -84,7 +84,8 @@ abnormal_disconnect_test() ->
 
 await_empty(Manager, Deadline) ->
     case sys:get_state(Manager) of
-        #{accounts := A, monitors := M} when map_size(A) =:= 0, map_size(M) =:= 0 -> ok;
+        #{bindings := Bindings, monitors := Monitors}
+                when map_size(Bindings) =:= 0, map_size(Monitors) =:= 0 -> ok;
         _ ->
             ?assert(erlang:monotonic_time(millisecond) < Deadline),
             await_empty(Manager, Deadline)

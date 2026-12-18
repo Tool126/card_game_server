@@ -1,4 +1,4 @@
-%% 连接持有自己的会话状态，账号归属由 session_mgr 统一管理。
+%% 连接持有自己的会话状态，角色 ID 与连接的绑定由 session_mgr 统一管理。
 -module(session).
 
 -export([connected/1, login/2, logout/1, matches_binding/2, disconnect/1]).
@@ -9,21 +9,23 @@
 connected(State) ->
     State#{phase => connected, connected_at => erlang:monotonic_time(millisecond)}.
 
--spec login(binary(), map()) -> {ok, pos_integer(), map()} | {error, common_pb:'ErrorCode'()}.
+-spec login(binary(), map()) -> {ok, role_mgr:role_id(), map()} | {error, common_pb:'ErrorCode'()}.
 login(_Ticket, #{phase := connected, transport := ws}) ->
     {error, 'WSS_REQUIRED'};
 login(Ticket, #{phase := connected, transport := wss} = State) ->
     maybe
-        {ok, AccountId} ?= verify(Ticket),
-        {ok, Ref} ?= bind(AccountId),
-        NewState = State#{phase => authenticated, account_id => AccountId, binding_ref => Ref},
-        {ok, AccountId, NewState}
+        {ok, RoleId} ?= verify(Ticket),
+        %% 角色数据就绪后再绑定，初始化失败不能顶掉已有连接。
+        ok ?= role_mgr:ensure_role(RoleId),
+        {ok, Ref} ?= bind(RoleId),
+        NewState = State#{phase => authenticated, role_id => RoleId, binding_ref => Ref},
+        {ok, RoleId, NewState}
     end;
 login(_Ticket, _State) ->
     {error, 'INVALID_STATE'}.
 
-bind(AccountId) ->
-    case session_mgr:bind(AccountId) of
+bind(RoleId) ->
+    case session_mgr:bind(RoleId) of
         Ref when is_reference(Ref) -> {ok, Ref};
         {error, _} = Error -> Error
     end.
@@ -32,7 +34,7 @@ bind(AccountId) ->
 logout(#{phase := authenticated, binding_ref := Ref} = State) ->
     case session_mgr:logout(Ref) of
         ok ->
-            NewState = maps:without([account_id, binding_ref], State),
+            NewState = maps:without([role_id, binding_ref], State),
             {ok, NewState#{phase := connected}};
         stale ->
             {error, 'INVALID_STATE'};
@@ -52,7 +54,8 @@ disconnect(#{binding_ref := Ref}) ->
 disconnect(_State) ->
     ok.
 
-%% 只把凭据交给临时验证进程，管理器仅接收已确认的账号。
+-spec verify(binary()) -> {ok, role_mgr:role_id()} | {error, common_pb:'ErrorCode'()}.
+%% 只把凭据交给临时验证进程，管理器仅接收已确认的角色 ID。
 verify(Ticket) when is_binary(Ticket), byte_size(Ticket) >= 1, byte_size(Ticket) =< 512 ->
     case application:get_env(card_game_server, ticket_verifier) of
         {ok, Verify} when is_function(Verify, 1) -> verify_with_timeout(Verify, Ticket);
@@ -84,7 +87,7 @@ verify_with_timeout(Verify, Ticket) ->
 %% 在外部回调边界隔离异常。异常值和调用参数可能包含凭据，只记录异常类别。
 run_verifier(Verify, Ticket) ->
     try Verify(Ticket) of
-        {ok, Id} when is_integer(Id), Id > 0, Id =< 16#FFFFFFFFFFFFFFFF -> {ok, Id};
+        {ok, RoleId} when is_integer(RoleId), RoleId > 0, RoleId =< 16#FFFFFFFFFFFFFFFF -> {ok, RoleId};
         {error, invalid_ticket} -> {error, 'INVALID_TICKET'};
         {error, _} -> {error, 'AUTH_UNAVAILABLE'};
         _ ->

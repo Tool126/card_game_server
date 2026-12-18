@@ -16,4 +16,6 @@ enum ErrorCode {
   AUTH_UNAVAILABLE = 10;      // 认证服务不可用
   SESSION_UNAVAILABLE = 11;   // 会话操作结果不确定，需要重新连接
   INTERNAL_ERROR = 12;        // 服务端返回了不符合约定的错误码
+  reserved 13, 14;            // 原注册相关错误码
+  ROLE_UNAVAILABLE = 15;      // 角色服务暂不可用
 }

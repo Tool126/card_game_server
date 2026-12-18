@@ -89,6 +89,14 @@ async function checkClient(id, data, closeCode) {
     expected.writeBigUInt64LE(id, 6);
     expected[18] = secure ? 10 : 9; // AUTH_UNAVAILABLE or WSS_REQUIRED
     assert.deepEqual(Buffer.from((await result)[0].data), expected);
+    // The retired registration command must never create a role.
+    const registration = Buffer.from(login);
+    registration.writeUInt16LE(1106, 4);
+    expected[15] = 0xd2;
+    expected[18] = 4; // UNKNOWN_COMMAND
+    const registrationResult = once(socket, "message");
+    socket.send(registration);
+    assert.deepEqual(Buffer.from((await registrationResult)[0].data), expected);
     const closed = once(socket, "close");
     socket.send(data);
     assert.equal((await closed)[0].code, closeCode);
@@ -96,4 +104,4 @@ async function checkClient(id, data, closeCode) {
 
 await Promise.all([checkClient(42n, "text", 1003), checkClient(43n, Buffer.alloc(65537), 1009)]);
 clearTimeout(deadline);
-console.log("Health, transport, subprotocol and login refusal checks passed");
+console.log("Health, transport, subprotocol and login refusal and retired command checks passed");

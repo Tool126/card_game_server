@@ -1,9 +1,9 @@
 %% 在独立的本机 WSS 监听器上运行真实客户端。验证器只随测试编译。
 -module(session_SUITE).
 
--export([all/0, clients/1, readiness/1, repeated_restart/1]).
+-export([all/0, clients/1, readiness/1, repeated_restart/1, role_restart/1]).
 
-all() -> [clients, readiness, repeated_restart].
+all() -> [clients, readiness, repeated_restart, role_restart].
 
 clients(Config) ->
     %% Common Test 运行时工作目录是日志目录，按测试源码位置寻找项目脚本。
@@ -22,6 +22,7 @@ run_clients(Scripts, CertDir, Options) ->
     Verify = fun
         (<<"alpha">>) -> {ok, 101};
         (<<"beta">>) -> {ok, 102};
+        (<<"gamma">>) -> {ok, 103};
         (<<"slow">>) -> timer:sleep(4000), {ok, 101};
         (_) -> {error, invalid_ticket}
     end,
@@ -34,9 +35,14 @@ run_clients(Scripts, CertDir, Options) ->
             Url = "wss://127.0.0.1:" ++ integer_to_list(ranch:get_port(gateway)) ++ "/ws",
             run(os:find_executable("node"), [filename:join(Scripts, "session_smoke.mjs"), Url],
                 [{"NODE_EXTRA_CA_CERTS", filename:join(CertDir, "ca.crt")}]),
-            #{accounts := Accounts, monitors := Monitors} = sys:get_state(session_mgr),
-            0 = map_size(Accounts),
+            #{bindings := Bindings, monitors := Monitors} = sys:get_state(session_mgr),
+            0 = map_size(Bindings),
             0 = map_size(Monitors),
+            {ok, #{role_id := 101, name := <<"Player101">>}} = role_mgr:load(101),
+            {ok, #{role_id := 102, name := <<"Player102">>}} = role_mgr:load(102),
+            {ok, #{role_id := 103, name := <<"Player103">>}} = role_mgr:load(103),
+            3 = map_size(sys:get_state(role_mgr)),
+            [] = supervisor:which_children(role_sup),
             ok
         after
             lists:foreach(fun application:stop/1, lists:reverse(Started))
@@ -63,13 +69,40 @@ collect(Port) ->
 %% 使用真实监听器，避免只检查进程存在就把阻塞的服务判为就绪。
 readiness(_Config) ->
     with_gateway(fun() ->
-        ok = sys:suspend(session_mgr),
-        try
-            200 = status("/health/live"),
-            503 = status("/health/ready")
-        after
-            sys:resume(session_mgr)
-        end,
+        lists:foreach(fun(Service) ->
+            ok = sys:suspend(Service),
+            try
+                200 = status("/health/live"),
+                503 = status("/health/ready")
+            after
+                sys:resume(Service)
+            end,
+            200 = status("/health/ready")
+        end, [session_mgr, role_mgr, role_sup])
+    end).
+
+%% rest_for_one 只重启故障进程及其后的依赖，单个会话管理器重启保留角色数据。
+role_restart(_Config) ->
+    with_gateway(fun() ->
+        Sup = whereis(card_game_server_sup),
+        ok = role_mgr:ensure_role(101),
+        {ok, Role} = role_sup:start_role(101),
+        Manager = whereis(role_mgr),
+        Session = whereis(session_mgr),
+        RoleSup = whereis(role_sup),
+        Gateway = gateway_pid(Sup),
+        exit(Session, kill),
+        await_restart(Sup, Session, Gateway, erlang:monotonic_time(millisecond) + 3000),
+        false = is_process_alive(Role),
+        false = is_process_alive(RoleSup),
+        Manager = whereis(role_mgr),
+        {ok, NewRole} = role_sup:start_role(101),
+        NewSession = whereis(session_mgr),
+        NewGateway = gateway_pid(Sup),
+        exit(Manager, kill),
+        await_restart(Sup, NewSession, NewGateway, erlang:monotonic_time(millisecond) + 3000),
+        false = is_process_alive(NewRole),
+        {error, not_found} = role_mgr:load(101),
         200 = status("/health/ready"),
         ok
     end).

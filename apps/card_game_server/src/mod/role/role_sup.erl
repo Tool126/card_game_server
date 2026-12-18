@@ -1,0 +1,69 @@
+%% 动态子进程以角色 ID 为唯一键，temporary 子进程退出后由 OTP 移除。
+-module(role_sup).
+-behaviour(supervisor).
+
+-export([start_link/0, start_role/1, ready/0]).
+-export([init/1]).
+
+-define(START_TIMEOUT, 1000).
+
+start_link() ->
+    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+
+init([]) ->
+    {ok, {#{strategy => one_for_one}, []}}.
+
+-spec start_role(role_mgr:role_id()) ->
+    {ok, pid()} | {error, {already_started, pid()} | not_found | 'ROLE_UNAVAILABLE' | bad_request}.
+start_role(RoleId) ->
+    %% 先确定监督进程，避免把重启前读到的数据交给新的监督树。
+    case whereis(?MODULE) of
+        undefined -> {error, 'ROLE_UNAVAILABLE'};
+        Sup ->
+            maybe
+                {ok, Data} ?= role_mgr:load(RoleId),
+                start_child(Sup, Data)
+            end
+    end.
+
+start_child(Sup, #{role_id := RoleId} = Data) ->
+    Ref = make_ref(),
+    Deadline = erlang:monotonic_time(millisecond) + ?START_TIMEOUT,
+    Start = {role, start_link, [Data, {self(), Ref, Deadline}]},
+    Child = #{id => RoleId, start => Start, restart => temporary},
+    case bounded_call(fun() -> supervisor:start_child(Sup, Child) end, ?START_TIMEOUT) of
+        {ok, Pid} when is_pid(Pid) ->
+            %% 调用方可能在等待结果时被挂起，不能确认已经超时的启动。
+            case erlang:monotonic_time(millisecond) < Deadline andalso is_process_alive(Pid) of
+                true ->
+                    Pid ! {started, Ref},
+                    {ok, Pid};
+                false -> {error, 'ROLE_UNAVAILABLE'}
+            end;
+        {error, {already_started, Pid}} ->
+            {error, {already_started, Pid}};
+        _ ->
+            {error, 'ROLE_UNAVAILABLE'}
+    end.
+
+-spec ready() -> boolean().
+ready() ->
+    %% 只探测一次查找。角色 ID 从 1 开始，查询 0 可以避免遍历全部在线角色。
+    bounded_call(fun() -> supervisor:get_childspec(?MODULE, 0) end, 200) =:= {error, not_found}.
+
+%% supervisor 的同步接口默认无限等待。即使发起进程退出，临时进程也有独立期限。
+bounded_call(Call, Timeout) ->
+    {Pid, Mon} = spawn_monitor(fun() ->
+        {ok, Timer} = timer:kill_after(Timeout),
+        Result = Call(),
+        timer:cancel(Timer),
+        exit({result, Result})
+    end),
+    receive
+        {'DOWN', Mon, process, Pid, {result, Result}} -> Result;
+        {'DOWN', Mon, process, Pid, _Reason} -> unavailable
+    after Timeout ->
+        exit(Pid, kill),
+        demonitor(Mon, [flush]),
+        unavailable
+    end.

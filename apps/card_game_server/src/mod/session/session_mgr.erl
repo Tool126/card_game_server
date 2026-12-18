@@ -1,4 +1,4 @@
-%% 单节点账号登记
+%% 单节点会话登记，按角色 ID 维护连接归属
 -module(session_mgr).
 -behaviour(gen_server).
 
@@ -15,13 +15,13 @@ start_link() ->
 -define(COMMITTED, 1).
 -define(CANCELLED, 2).
 
-%% 绑定一个账号到当前连接进程
--spec bind(1..16#FFFFFFFFFFFFFFFF) ->
+%% 将角色 ID 绑定到当前连接进程
+-spec bind(role_mgr:role_id()) ->
     reference() | {error, bad_request | 'AUTH_UNAVAILABLE' | 'SESSION_UNAVAILABLE'}.
-bind(AccountId) ->
+bind(RoleId) ->
     Gate = atomics:new(1, []),
     Deadline = erlang:monotonic_time(millisecond) + ?CALL_TIMEOUT,
-    case request({bind, AccountId, Deadline, Gate}, ?CALL_TIMEOUT) of
+    case request({bind, RoleId, Deadline, Gate}, ?CALL_TIMEOUT) of
         {reply, Result} -> Result;
         unavailable ->
             %% 只有取消成功时，才能确定登记未生效，允许在原连接重试。
@@ -46,8 +46,8 @@ ready() ->
 
 %% 统一的请求-响应封装
 request(Message, Timeout) ->
-    Id = gen_server:send_request(?MODULE, Message),
-    case gen_server:receive_response(Id, Timeout) of
+    ReqId = gen_server:send_request(?MODULE, Message),
+    case gen_server:receive_response(ReqId, Timeout) of
         {reply, _} = Reply -> Reply;
         timeout -> unavailable;
         {error, {_Reason, _Server}} -> unavailable
@@ -59,21 +59,21 @@ disconnect(Ref) ->
     gen_server:cast(?MODULE, {disconnect, self(), Ref}).
 
 %% 初始状态：
-%% accounts: #{AccountId => {Pid, Ref}}
-%% monitors: #{Ref => AccountId}
+%% bindings: #{RoleId => {Pid, Ref}}
+%% monitors: #{Ref => RoleId}
 init([]) ->
-    {ok, #{accounts => #{}, monitors => #{}}}.
+    {ok, #{bindings => #{}, monitors => #{}}}.
 
 handle_call(ready, _From, State) ->
     {reply, ok, State};
 %% 绑定请求
-handle_call({bind, Id, Deadline, Gate}, {Pid, _}, State)
-        when is_integer(Id), Id > 0, Id =< 16#FFFFFFFFFFFFFFFF,
+handle_call({bind, RoleId, Deadline, Gate}, {Pid, _}, State)
+        when is_integer(RoleId), RoleId > 0, RoleId =< 16#FFFFFFFFFFFFFFFF,
              is_integer(Deadline), is_reference(Gate), is_pid(Pid), node(Pid) =:= node() ->
     case erlang:monotonic_time(millisecond) < Deadline andalso is_process_alive(Pid)
             andalso try_commit(Gate) of
         ok ->
-            {Ref, NewState} = register_binding(Id, Pid, State),
+            {Ref, NewState} = register_binding(RoleId, Pid, State),
             {reply, Ref, NewState};
         invalid_gate ->
             {reply, {error, bad_request}, State};
@@ -111,9 +111,9 @@ try_commit(Gate) ->
     end.
 
 %% 注册绑定
-register_binding(Id, Pid, #{accounts := Accounts, monitors := Monitors}) ->
+register_binding(RoleId, Pid, #{bindings := Bindings, monitors := Monitors}) ->
     Ref = monitor(process, Pid),
-    Remaining = case maps:find(Id, Accounts) of
+    Remaining = case maps:find(RoleId, Bindings) of
         {ok, {OldPid, OldRef}} ->
             %% 清除旧 monitor 及邮箱中可能残留的 DOWN，避免后续误触发 release
             demonitor(OldRef, [flush]),
@@ -123,15 +123,15 @@ register_binding(Id, Pid, #{accounts := Accounts, monitors := Monitors}) ->
         error ->
             Monitors
     end,
-    {Ref, #{accounts => Accounts#{Id => {Pid, Ref}}, monitors => Remaining#{Ref => Id}}}.
+    {Ref, #{bindings => Bindings#{RoleId => {Pid, Ref}}, monitors => Remaining#{Ref => RoleId}}}.
 
 %% 释放绑定
-release(Pid, Ref, State = #{accounts := Accounts, monitors := Monitors}) ->
+release(Pid, Ref, State = #{bindings := Bindings, monitors := Monitors}) ->
     maybe
-        {ok, Id} ?= maps:find(Ref, Monitors),
-        {ok, {Pid, Ref}} ?= maps:find(Id, Accounts),
+        {ok, RoleId} ?= maps:find(Ref, Monitors),
+        {ok, {Pid, Ref}} ?= maps:find(RoleId, Bindings),
         demonitor(Ref, [flush]),
-        {ok, #{accounts => maps:remove(Id, Accounts), monitors => maps:remove(Ref, Monitors)}}
+        {ok, #{bindings => maps:remove(RoleId, Bindings), monitors => maps:remove(Ref, Monitors)}}
     else
         _ -> {stale, State}
     end.

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package card_game;
 
-// 1101 登录
+// 1101 登录，首次验证通过后自动初始化角色
 message Proto_1101 {
   message Request {
     bytes ticket = 1; // 验证器签发的凭据
@@ -11,7 +11,7 @@ message Proto_1101 {
   message Response {
     reserved 1;
     reserved "result";
-    uint64 account_id = 2;  // 账号 ID，由服务端确定
+    uint64 role_id = 2;  // 角色 ID，由服务端确定
   }
 }
 
