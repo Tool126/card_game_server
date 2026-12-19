@@ -2,26 +2,49 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-export([storage_contract/0]).
+
+%% 内存版和临时 MySQL 实例共用。初始状态中角色 1 必须不存在。
+storage_contract() ->
+    ?assertEqual({error, not_found}, role_mgr:load(1)),
+    ok = role_mgr:ensure_role(1),
+    {ok, Data} = role_mgr:load(1),
+    ?assertMatch(#{role_id := 1, name := <<"Player1">>, level := 1, exp := 0}, Data),
+    ?assert(is_integer(maps:get(created_at, Data))),
+    ?assertEqual(ok, role_mgr:ensure_role(1)),
+    ?assertEqual({ok, Data}, role_mgr:load_or_create(1)),
+    ?assertEqual({error, bad_request}, role_mgr:ensure_role(0)),
+    ?assertEqual({error, bad_request}, role_mgr:ensure_role(1 bsl 64)),
+    ?assertEqual({error, bad_request}, role_mgr:load(1.0)),
+    ?assertEqual({error, bad_request}, role_mgr:load_or_create(-1)),
+    Data.
+
 role_data_test() ->
     {ok, Manager} = role_mgr:start_link(),
     try
         Max = 16#FFFFFFFFFFFFFFFF,
-        ?assertEqual({error, not_found}, role_mgr:load(1)),
-        ok = role_mgr:ensure_role(1),
+        Data = storage_contract(),
         ok = role_mgr:ensure_role(Max),
-        {ok, Data} = role_mgr:load(1),
-        ?assertMatch(#{role_id := 1, name := <<"Player1">>, level := 1, exp := 0}, Data),
-        ?assert(is_integer(maps:get(created_at, Data))),
         ?assertMatch({ok, #{role_id := Max, name := <<"Player18446744073709551615">>}}, role_mgr:load(Max)),
-        ?assertEqual(ok, role_mgr:ensure_role(1)),
-        ?assertEqual({error, bad_request}, role_mgr:ensure_role(0)),
-        ?assertEqual({error, bad_request}, role_mgr:ensure_role(Max + 1)),
-        ?assertEqual({error, bad_request}, role_mgr:load(1.0)),
         ?assertEqual({error, bad_request}, gen_server:call(Manager, unknown)),
         gen_server:cast(Manager, unknown),
         Manager ! unknown,
         ?assertEqual({ok, Data}, role_mgr:load(1)),
         ?assertEqual(2, map_size(sys:get_state(Manager)))
+    after
+        gen_server:stop(Manager)
+    end.
+
+mysql_without_pool_test() ->
+    {ok, Manager} = role_mgr:start_link(mysql),
+    try
+        ?assertEqual({error, 'ROLE_UNAVAILABLE'}, role_mgr:load(101)),
+        ?assertEqual({error, 'ROLE_UNAVAILABLE'}, role_mgr:ensure_role(101)),
+        ?assertEqual({error, 'ROLE_UNAVAILABLE'}, role_mgr:load_or_create(101)),
+        ?assertEqual({error, bad_request}, gen_server:call(Manager, unknown)),
+        gen_server:cast(Manager, unknown),
+        Manager ! unknown,
+        ?assertEqual(mysql, sys:get_state(Manager))
     after
         gen_server:stop(Manager)
     end.

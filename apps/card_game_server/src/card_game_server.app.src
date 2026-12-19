@@ -16,7 +16,7 @@
     ]},
     %% 默认配置，可通过 sys.config 覆盖
     {env, [
-        %% 批次 11 仅启用数据库基础设施，角色数据仍在内存中。
+        %% 默认使用内存角色记录，配置 MySQL 后从 roles 表初始化和加载。
         {mysql, disabled},
         {transport, ws},
         %% 只接受本机连接

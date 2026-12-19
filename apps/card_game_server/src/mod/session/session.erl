@@ -18,7 +18,6 @@ login(Ticket, #{phase := connected, transport := wss} = State) ->
     maybe
         {ok, RoleId} ?= verify(Ticket),
         %% 角色数据就绪后再绑定，初始化失败不能顶掉已有连接。
-        ok ?= role_mgr:ensure_role(RoleId),
         {ok, Pid, Ref, Token} ?= bind(RoleId, true),
         authenticated(RoleId, Pid, Ref, Token, State)
     end;

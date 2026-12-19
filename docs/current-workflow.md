@@ -1,6 +1,6 @@
 # 从启动到第一条心跳，读懂卡牌游戏服务端
 
-**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出、顶号、断线恢复和接收会话失效通知。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统、数据库和卡牌对局还没有接入。
+**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出、顶号、断线恢复和接收会话失效通知。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建角色，默认放在内存，启用 MySQL 时写入数据库。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统和卡牌对局还没有接入。
 
 假设你要写游戏的启动界面。界面上有四行字，默认服务能让前两行亮起来。
 
@@ -91,7 +91,7 @@ TCP 在这里提供按顺序传输的字节流。WebSocket 让双方在一条连
 ~~~text
 运行中的进程关系（简化）
 card_game_server_sup                 顶层监督进程
-├── role_mgr                        按角色 ID 保存的内存记录
+├── role_mgr                        管理内存记录或选择 MySQL 读取路径
 ├── session_mgr                     所有连接共享的账号登记
 ├── role_sup                        按 ID 监督角色进程，刚启动时没有子进程
 ├── Ranch 网关监督子树
@@ -122,7 +122,7 @@ websocket_handle/2
 | [src/mod/network/](../apps/card_game_server/src/mod/network/) | 第 10 组网络协议 | `network_handler` 把 1001 交给 `network:heartbeat/0` 读取服务器时间 |
 | [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，首次自动建角，再由 `session_mgr` 登记连接 |
 | [src/db/](../apps/card_game_server/src/db/) | MySQL 连接与查询 | 顶层直接监督连接池，`db_pool` 分配连接，`db` 提供配置校验、就绪检查和参数化查询 |
-| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 保存角色记录，`role_sup` 按需为每个 ID 启动一个 `role`，`role_handler` 把 2001 交给 `role:query/1` |
+| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 提供统一的角色读取和初始化接口，`role_db` 负责角色 SQL，`role_sup` 按需为每个 ID 启动一个 `role`，`role_handler` 把 2001 交给 `role:query/1` |
 
 客户端请求和进程通知走两条路径。
 
@@ -276,7 +276,7 @@ bin/card_game_server foreground
       → card_game_server_sup:start_link(Config)
           → OTP 调用 card_game_server_sup:init(Config)
               → gateway:child_spec(Config)
-          → role_mgr:start_link() 启动角色数据管理器
+          → role_mgr:start_link(Storage) 启动角色数据管理器
           → session_mgr:start_link(Lifetime, Window) 传入会话有效期和恢复窗口
           → role_sup:start_link() 启动角色监督进程
           → 再启动 Ranch 网关子树
@@ -366,11 +366,11 @@ start_link(Config) ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
 
 init(#{mysql := Mysql, session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
-    Database = case Mysql of
-        disabled -> [];
-        _ -> [#{id => db_pool, start => {db_pool, start_link, [Mysql]}}]
+    {Storage, Database} = case Mysql of
+        disabled -> {memory, []};
+        _ -> {mysql, [#{id => db_pool, start => {db_pool, start_link, [Mysql]}}]}
     end,
-    Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
+    Roles = #{id => role_mgr, start => {role_mgr, start_link, [Storage]}},
     Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime, Window]}},
     RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
         type => supervisor, shutdown => infinity},
@@ -381,8 +381,8 @@ init(#{mysql := Mysql, session_lifetime_ms := Lifetime, session_resume_window_ms
 
 1. `?MODULE` 在这里展开为 `card_game_server_sup`。第一个参数让监督进程用这个名字在本节点注册。后面可以通过名字找到它。
 2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init/1` 收到的 map，模式匹配将会话有效期和恢复窗口分别赋给 `Lifetime` 和 `Window`。
-3. 默认列表有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。配置 MySQL 后，在末尾增加 `db_pool`。普通断库由池重连。池进程单独崩溃时，顶层只重启池，已有角色和网关不受影响。
-4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，则内存记录丢失，后面的所有子进程也会重启。
+3. 默认列表有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。默认传给 `role_mgr` 的 `Storage` 是 `memory`。配置 MySQL 后，传入 `mysql`，并在末尾增加 `db_pool`。普通断库由池重连。池进程单独崩溃时，顶层只重启池，已有角色和网关不受影响。
+4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，后面的所有子进程也会重启。内存模式的记录会丢失，MySQL 中已提交的记录会保留。
 5. 顶层监督进程在 10 秒内最多允许 3 次重启。超过限制时监督进程会退出，避免持续重启。
 
 在终端 B 查看顶层监督进程直接管理了谁。
@@ -690,7 +690,7 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | WSS 验证器缺失、异常、超时或登记已取消 | `session:login/2` | `AUTH_UNAVAILABLE = 10` | 原值 |
 | 登录登记已提交但结果未知，或登出无法确认 | `session_mgr` | `SESSION_UNAVAILABLE = 11` | 原值 |
 | 业务返回了非法错误码 | `protocol:checked_error_code/2` | `INTERNAL_ERROR = 12` | 原值 |
-| 登录时角色管理器不可用 | `role_mgr:ensure_role/1` | `ROLE_UNAVAILABLE = 15` | 原值 |
+| 登录时角色管理器或已启用的数据库不可用 | `role_mgr:load_or_create/1` | `ROLE_UNAVAILABLE = 15` | 原值 |
 
 包头不可信时，服务端把原命令号和请求 ID 都置零。第 1 节的短包回包末尾只有 `10 01`，表示字段 2 的值为 1。字段 1 的值为默认值 0，编码时省略了它。另一个有趣的对照是 `08 07`，它构成一个完整的未知字段，当前解码器会忽略它，心跳照常成功。
 
@@ -816,8 +816,9 @@ A 和 B 先分别用测试凭据登录角色 101 和 102。新老玩家都发 `1
 ~~~text
 session:login/2
   → verify(Ticket)                验证凭据，得到 {ok, 101}
-  → role_mgr:ensure_role(101)     没有记录就创建，已有记录保持原样
-  → role_sup:start_for_login(101) 启动或复用角色进程 P
+  → role_sup:start_for_login(101)
+      → role_mgr:load_or_create(101) 读取记录，缺失时自动创建
+      → 启动或复用角色进程 P
   → session_mgr:bind(101, P)      连接向 P 发起绑定
   → role:handle_call/3            P 确认自己管理 101
   → session_mgr:claim/5           P 登记成功，收到绑定引用、绝对截止时间和管理器 PID
@@ -828,15 +829,15 @@ A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可�
 
 还有一个容易忽略的时间差。假设登记时 `session_mgr` 的 PID 是 M1。M1 崩溃后，监督进程需要一点时间才能关掉旧连接和角色进程 P。这时 A 又发来 `2001`，P 手里还握着上次的绑定引用。P 会用 `whereis(session_mgr)` 查一下现在的管理器。查不到，或者查到的已经是 M2，P 就返回 `INVALID_STATE`。这个检查只读本机进程注册表。
 
-脚本还会让 20 条连接同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。20 条连接先后收到登录成功，其中 19 条随后各收到一次 `1105` 并关闭。最后完成绑定的连接可以查询 103 并正常登出。
+脚本还会让 20 条连接同时首次登录角色 103。内存模式下，`role_mgr` 一次只处理一条消息，只有第一条会初始化数据。MySQL 实验将连接池设为 20，允许同时查库。`roles` 表的主键保证只写入一行，遇到重复主键的请求会重新读取这一行。20 条连接先后收到登录成功，其中 19 条随后各收到一次 `1105` 并关闭。最后完成绑定的连接可以查询 103 并正常登出。
 
 假设 A 已登录账号 101，B 也想登录这个账号。
 
 1. A 的连接状态包含 `phase => authenticated`、`role_id => 101`、`role_pid => P` 和 `binding_ref => RefA`。管理器在 `bindings` 中保存对应的连接、角色进程及两个监控引用。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
-2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后先用 `role_mgr:ensure_role(101)` 确认角色数据，找到已有的 P，再调用 `session_mgr:bind(101, P)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
+2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后，`role_sup:start_for_login(101)` 先调用 `role_mgr:load_or_create(101)` 取得资料，找到已有的 P，再调用 `session_mgr:bind(101, P)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
 3. 管理器串行处理登记。角色 101 继续由 P 处理，连接换成 B，绑定引用换成 RefB，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
 4. A 的 [websocket_info/2](../apps/card_game_server/src/gateway/websocket_handler.erl) 调用 `session:matches_binding/2` 核对引用，匹配时由网关发出游戏推送 `1105`，请求编号为 0。接着用 WebSocket 关闭码 `4001` 结束连接。即使 A 还来得及发送登出，管理器也会拒绝旧的 PID 和引用，B 仍然可以正常登出。
-5. B 发 `1102`，管理器解除登记，通知 P 核对 RefB 后退出，内存记录仍在。B 回到 `connected`，可以沿用同一条连接再次登录。若已登录的连接进程异常退出，管理器会收到 `DOWN`，会话进入待恢复状态。
+5. B 发 `1102`，管理器解除登记，通知 P 核对 RefB 后退出，角色记录仍在。B 回到 `connected`，可以沿用同一条连接再次登录。若已登录的连接进程异常退出，管理器会收到 `DOWN`，会话进入待恢复状态。
 
 **如果 B 等不到登录结果，A 会被顶掉吗？** 关键在于管理器是否已经提交登记。角色确认与登记共用 1 秒期限，超时后尝试取消。管理器和 B 通过同一个原子变量争取提交或取消的权利，只有一方能成功。
 
@@ -917,4 +918,4 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 [阶段 3 联调记录](session-plan.md#批次-10-阶段联调与验收)列出了接管、掉线、恢复、失效、回收和重启的检查结果。想跟着看进程数量的变化，可以按 [README](../README.md#回归与本机负载测试) 运行负载测试，在 Common Test 的 `session_suite.load.html` 中搜索 `active=`。玩家掉线后，在线数减少，待恢复数增加，角色进程还在。登出后两种会话数和角色进程数都归零，角色记录仍在 `role_mgr` 的内存里。
 
-**批次 11 已接通 MySQL 基础设施。** 例如，开启数据库配置后，停止本机测试数据库，HTTP 服务仍可接收请求。此时 live 为 200，ready 为 503。恢复数据库后，连接池会重新建连，ready 恢复为 200。登录和查询仍使用内存，批次 12 将接入角色初始化和加载。详见[MySQL 实验](mysql.md)和[实施计划](implementation-plan.md#后续批次)。
+**批次 12 已接通 MySQL 建角和加载。** 比如角色 102 已在线，此时停掉本机测试数据库，live 为 200，ready 为 503。另一条连接尝试登录 102 会收到错误码 15，原连接仍能发 `2001` 从角色进程读取资料。数据库恢复后，连接池会重新建连，ready 恢复为 200。重启游戏服后，旧恢复凭据失效，重新发 `1101` 可以读回数据库中的资料。详见[MySQL 实验](mysql.md)和[实施计划](implementation-plan.md#后续批次)。

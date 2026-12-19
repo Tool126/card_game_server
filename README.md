@@ -87,9 +87,9 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 ## MySQL 基础设施
 
-默认关闭，原有 WS 和 WSS 启动命令仍然可用。批次 11 新增[连接池](apps/card_game_server/src/db/)、[建表 SQL](apps/card_game_server/priv/sql/001_create_roles.sql) 和[配置示例](config/sys.mysql.config.example)。启用后，应用会连接指定的 MySQL 实例并检查数据库版本。**当前登录和角色查询仍使用内存记录**，持久化读写从批次 12 接入。
+默认关闭，原有 WS 和 WSS 启动命令仍然可用。批次 11 新增[连接池](apps/card_game_server/src/db/)、[建表 SQL](apps/card_game_server/priv/sql/001_create_roles.sql) 和[配置示例](config/sys.mysql.config.example)。批次 12 接入[角色加载](apps/card_game_server/src/mod/role/role_db.erl)。启用后，`1101` 验证成功再查库，缺少角色时自动创建。`2001` 从在线角色进程读取。
 
-本机有 MySQL 8.4 完整二进制目录时，可运行以下独立验收。脚本创建临时实例，在本机随机端口执行建表、参数化查询、超时、断库和恢复检查，结束后清理。默认从 `_local/mysql84` 读取程序，其他位置可设置 `MYSQL_BASEDIR`。详见[配置、启动及故障处理](docs/mysql.md)。
+本机有 MySQL 8.4 完整二进制目录时，可运行以下独立验收。脚本创建临时实例，在本机随机端口验证建表、参数化查询、超时、断库恢复、WSS 并发建角和重启后登录，结束后清理。默认从 `_local/mysql84` 读取程序，其他位置可设置 `MYSQL_BASEDIR`。详见[配置、启动及故障处理](docs/mysql.md)。
 
 ~~~sh
 scripts/test_mysql.sh
@@ -101,7 +101,7 @@ scripts/test_mysql.sh
 
 **新老玩家都只发一次 `1101`**。客户端通过 WSS 提交 1～512 字节的 ticket。服务端验证凭据取得 `RoleId`，首次登录自动创建角色，已有角色保留原进度。角色数据就绪后启动或复用唯一的角色进程，绑定成功才返回 `role_id` 和 `resume_token`。如果角色服务不可用，返回 `ROLE_UNAVAILABLE = 15`，可在原连接重试。
 
-角色记录由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 保存在内存中。角色数据管理器或服务重启后，下一次登录会初始化新记录。同号接管复用 [role](apps/card_game_server/src/mod/role/role.erl) 进程并更换绑定引用。登出或恢复窗口结束后释放进程，记录保留。
+默认由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 在内存中保存记录，管理器或服务重启后记录丢失。启用 MySQL 后，重启需重新发 `1101` 登录，服务端会读回原有资料。数据库不可用时登录返回 `ROLE_UNAVAILABLE`，不会在内存中新建角色。同号接管复用 [role](apps/card_game_server/src/mod/role/role.erl) 进程并更换绑定引用。登出或恢复窗口结束后释放进程，记录保留。
 
 **意外断线**后，在新 WSS 连接上发送 `1103` 和上次收到的 32 字节 `resume_token`。成功时复用原角色进程，客户端立即换用新凭据。收到 `SESSION_ACTIVE = 17` 表示旧连接仍在线，可稍后重试。收到 `INVALID_RESUME_TOKEN = 16` 或丢失成功回包时，重新用 ticket 登录。主动发送 WebSocket 关闭帧、登出、顶号、失效或重启后，旧凭据均不可恢复。
 

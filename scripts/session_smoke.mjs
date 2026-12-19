@@ -162,6 +162,53 @@ async function roleInfo(socket, id, hex = query) {
 
 const startedAt = Math.floor(Date.now() / 1000);
 
+async function checkContenders(b) {
+    // All contenders receive 1101. Exactly 19 then receive one 1105 and close.
+    const contenders = [b, ...await Promise.all(Array.from({ length: 19 }, connect))];
+    const messages = new Map();
+    const closedClients = new Set();
+    const losers = Promise.withResolvers();
+    for (const socket of contenders) {
+        messages.set(socket, []);
+        socket.addEventListener("message", event => {
+            const packet = Buffer.from(event.data);
+            messages.get(socket).push(packet.subarray(0, 18).toString("hex"));
+        });
+        socket.addEventListener("close", event => {
+            if (closedClients.size === contenders.length - 1) return;
+            assert.equal(event.code, 4001);
+            assert.deepEqual(messages.get(socket), [successC, replaced]);
+            closedClients.add(socket);
+            if (closedClients.size === contenders.length - 1) losers.resolve();
+        }, { once: true });
+    }
+    await Promise.all(contenders.map(socket => login(socket, loginC, successC)));
+    await losers.promise;
+    const [winner] = contenders.filter(socket => !closedClients.has(socket));
+    assert.deepEqual(messages.get(winner), [successC]);
+    await roleInfo(winner, 103);
+    await request(winner, logout, loggedOut);
+    await request(winner, query, noSession);
+    return winner;
+}
+
+// Reopen rows written by the preceding Erlang VM. Only role 103 starts fresh.
+async function checkMysql() {
+    const client = await connect();
+    const expected = Buffer.from([8, 101, 18, 8, ...Buffer.from("existing"), 24, 7, 32, 42, 40, 123]);
+    for (let i = 0; i < 2; i++) {
+        await login(client, loginA, successA);
+        const response = await exchange(client, query);
+        assert.equal(response.readUInt32LE(), 10 + expected.length);
+        assert.equal(response.readUInt16LE(4), 2001);
+        assert.equal(response.readBigUInt64LE(6), 42n);
+        assert.deepEqual(response.subarray(14), expected);
+        await request(client, logout, loggedOut);
+    }
+    await checkContenders(client);
+    console.log("WSS MySQL restart, repeat login and 20 concurrent first logins passed");
+}
+
 async function checkClients() {
     await checkRecovery();
     const [a, b] = await Promise.all([connect(), connect()]);
@@ -189,32 +236,7 @@ async function checkClients() {
     assert.deepEqual(await roleInfo(b, 101), initial);
     await request(b, logout, loggedOut);
     await request(b, logout, "0f000000ea032a0000000000000008ce081007");
-    // All contenders receive 1101. Exactly 19 then receive one 1105 and close.
-    const contenders = [b, ...await Promise.all(Array.from({ length: 19 }, connect))];
-    const messages = new Map();
-    const closedClients = new Set();
-    const losers = Promise.withResolvers();
-    for (const socket of contenders) {
-        messages.set(socket, []);
-        socket.addEventListener("message", event => {
-            const packet = Buffer.from(event.data);
-            messages.get(socket).push(packet.subarray(0, 18).toString("hex"));
-        });
-        socket.addEventListener("close", event => {
-            if (closedClients.size === contenders.length - 1) return;
-            assert.equal(event.code, 4001);
-            assert.deepEqual(messages.get(socket), [successC, replaced]);
-            closedClients.add(socket);
-            if (closedClients.size === contenders.length - 1) losers.resolve();
-        }, { once: true });
-    }
-    await Promise.all(contenders.map(socket => login(socket, loginC, successC)));
-    await losers.promise;
-    const [winner] = contenders.filter(socket => !closedClients.has(socket));
-    assert.deepEqual(messages.get(winner), [successC]);
-    await roleInfo(winner, 103);
-    await request(winner, logout, loggedOut);
-    await request(winner, query, noSession);
+    const winner = await checkContenders(b);
     console.log("WSS first login, repeat login, role query, role isolation, takeover, old socket close and logout passed");
 
     const peer = await connect();
@@ -234,6 +256,7 @@ async function checkClients() {
 
 try {
     if (process.argv[3] === "idle") await checkIdleResume();
+    else if (process.argv[3] === "mysql") await checkMysql();
     else await checkClients();
 } finally {
     for (const socket of sockets) socket.close();

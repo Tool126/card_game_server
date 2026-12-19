@@ -1,8 +1,8 @@
-%% 单服内存数据。按角色 ID 保存角色数据，在线连接由 session_mgr 管理。
+%% 角色记录入口。存储方式由监督树启动时确定，断库期间不得切回内存建角。
 -module(role_mgr).
 -behaviour(gen_server).
 
--export([start_link/0, ensure_role/1, load/1, ready/0]).
+-export([start_link/0, start_link/1, ensure_role/1, load_or_create/1, load/1, ready/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -export_type([role_id/0, data/0]).
 
@@ -19,17 +19,44 @@
 }.
 
 start_link() ->
-    gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+    start_link(memory).
 
-%% 仅在登录验证通过后调用。重复登录直接复用已有角色，读取接口不会隐式建角。
+start_link(Storage) ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE, Storage, []).
+
+%% 保留服内初始化接口。登录直接使用返回的记录，避免为同一次登录重复加载。
 -spec ensure_role(role_id()) -> ok | {error, 'ROLE_UNAVAILABLE' | bad_request}.
 ensure_role(RoleId) ->
-    Deadline = erlang:monotonic_time(millisecond) + ?CALL_TIMEOUT,
-    request({ensure_role, RoleId, Deadline}, ?CALL_TIMEOUT).
+    case load_or_create(RoleId) of
+        {ok, _} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+-spec load_or_create(role_id()) -> {ok, data()} | {error, 'ROLE_UNAVAILABLE' | bad_request}.
+load_or_create(RoleId) ->
+    fetch(ensure_role, RoleId).
 
 -spec load(role_id()) -> {ok, data()} | {error, not_found | 'ROLE_UNAVAILABLE' | bad_request}.
 load(RoleId) ->
-    request({load, RoleId}, ?CALL_TIMEOUT).
+    fetch(load, RoleId).
+
+fetch(Action, RoleId) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?CALL_TIMEOUT,
+    case request({Action, RoleId, Deadline}, ?CALL_TIMEOUT) of
+        mysql ->
+            %% 在调用方借用连接，不阻塞其他角色的请求。池直接监控真正的调用方。
+            Left = Deadline - erlang:monotonic_time(millisecond),
+            if
+                Left =< 0 -> {error, 'ROLE_UNAVAILABLE'};
+                Action =:= load -> role_db:load(RoleId, Left);
+                true -> role_db:load_or_create(new_role(RoleId), Left)
+            end;
+        Result -> Result
+    end.
+
+new_role(RoleId) ->
+    #{role_id => RoleId, name => <<"Player", (integer_to_binary(RoleId))/binary>>,
+      level => 1, exp => 0, created_at => erlang:system_time(second)}.
 
 -spec ready() -> boolean().
 ready() ->
@@ -43,34 +70,33 @@ request(Message, Timeout) ->
         {error, _} -> {error, 'ROLE_UNAVAILABLE'}
     end.
 
-init([]) ->
-    {ok, #{}}.
+init(memory) -> {ok, #{}};
+init(mysql) -> {ok, mysql}.
 
-handle_call(ready, _From, Roles) ->
-    {reply, ok, Roles};
-handle_call({ensure_role, RoleId, Deadline}, {Caller, _}, Roles)
-        when ?VALID_ROLE_ID(RoleId), is_integer(Deadline), is_pid(Caller), node(Caller) =:= node() ->
-    %% 查重与写入在同一次回调中完成，丢弃排队期间已过期或发起进程已退出的请求。
+handle_call(ready, _From, State) ->
+    {reply, ok, State};
+handle_call({Action, RoleId, Deadline}, {Caller, _}, State)
+        when (Action =:= ensure_role orelse Action =:= load), ?VALID_ROLE_ID(RoleId),
+             is_integer(Deadline), is_pid(Caller), node(Caller) =:= node() ->
     case erlang:monotonic_time(millisecond) < Deadline andalso is_process_alive(Caller) of
-        false ->
-            {reply, {error, 'ROLE_UNAVAILABLE'}, Roles};
-        true when is_map_key(RoleId, Roles) ->
-            {reply, ok, Roles};
-        true ->
-            Data = #{role_id => RoleId, name => <<"Player", (integer_to_binary(RoleId))/binary>>,
-                level => 1, exp => 0, created_at => erlang:system_time(second)},
-            {reply, ok, Roles#{RoleId => Data}}
+        false -> {reply, {error, 'ROLE_UNAVAILABLE'}, State};
+        true when State =:= mysql -> {reply, mysql, State};
+        true -> memory_role(Action, RoleId, State)
     end;
-handle_call({load, RoleId}, _From, Roles) when ?VALID_ROLE_ID(RoleId) ->
+handle_call(_Request, _From, State) ->
+    {reply, {error, bad_request}, State}.
+
+handle_cast(_Message, State) ->
+    {noreply, State}.
+
+handle_info(_Message, State) ->
+    {noreply, State}.
+
+memory_role(Action, RoleId, Roles) ->
     case maps:find(RoleId, Roles) of
         {ok, Data} -> {reply, {ok, Data}, Roles};
-        error -> {reply, {error, not_found}, Roles}
-    end;
-handle_call(_Request, _From, Roles) ->
-    {reply, {error, bad_request}, Roles}.
-
-handle_cast(_Message, Roles) ->
-    {noreply, Roles}.
-
-handle_info(_Message, Roles) ->
-    {noreply, Roles}.
+        error when Action =:= load -> {reply, {error, not_found}, Roles};
+        error ->
+            Data = new_role(RoleId),
+            {reply, {ok, Data}, Roles#{RoleId => Data}}
+    end.

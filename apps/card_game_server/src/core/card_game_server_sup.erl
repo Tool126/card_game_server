@@ -21,12 +21,12 @@ start_link(Config) ->
 
 init(#{mysql := Mysql, session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
     %% 可选的池放在 rest_for_one 末尾。池重启不影响内存角色与已有连接。
-    Database = case Mysql of
-        disabled -> [];
-        _ -> [#{id => db_pool, start => {db_pool, start_link, [Mysql]}}]
+    {Storage, Database} = case Mysql of
+        disabled -> {memory, []};
+        _ -> {mysql, [#{id => db_pool, start => {db_pool, start_link, [Mysql]}}]}
     end,
     %% 会话登记丢失后必须一并重启网关，避免旧连接沿用缓存的身份
-    Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
+    Roles = #{id => role_mgr, start => {role_mgr, start_link, [Storage]}},
     Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime, Window]}},
     RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
         type => supervisor, shutdown => infinity},

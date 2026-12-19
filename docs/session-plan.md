@@ -2,6 +2,8 @@
 
 **批次 1～10 已完成，见[阶段联调与验收](#批次-10-阶段联调与验收)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
 
+下文记录阶段 3 的内存实现。批次 12 起，登录通过 `role_sup:start_for_login/1` 调用 `role_mgr:load_or_create/1` 一次取得资料。当前流程见[登录与角色加载](mysql.md#一次登录怎样读取角色)。
+
 ### 已完成的可靠性修复
 
 | 范围 | 行为 | 验证位置 |
@@ -106,7 +108,7 @@ card_game_server_sup
 
 ## 4. 分批实施与验收
 
-批次 1～10 已完成。阶段 4 的 [MySQL 基础设施](mysql.md) 已完成，后续角色加载与持久化安排见[总计划](implementation-plan.md#后续批次)。
+批次 1～10 已完成。阶段 4 的 [MySQL 基础设施和角色加载](mysql.md) 已完成，后续进度更新事务安排见[总计划](implementation-plan.md#后续批次)。
 
 ### 批次 1 连接状态与校验入口
 
@@ -257,4 +259,4 @@ scripts/test_transport.sh
 
 专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103 已支持断线恢复，1106 已移除并返回 `UNKNOWN_COMMAND`。客户端以非零请求编号发送 1104、1105 返回 `INVALID_DIRECTION`。
 
-每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。批次 11 的 SQL 仅在独立测试库验证。批次 12 开始复用同一套契约测试验证 MySQL 版本，再单独验收并发建角、事务失败、重启读取和写入结果不确定时的重试。
+每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。批次 11～12 在独立测试库复用内存实现的契约测试，并单独验证并发建角、断库和重启读取。批次 13 将验证进度更新事务、回滚和提交结果不确定时的核对。

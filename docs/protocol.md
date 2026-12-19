@@ -101,7 +101,7 @@ Cmd rem 100.         %% 1，组内第一个操作
 | 登出结果不确定 | 1002 | `08 CE 08 10 0B` | `cmd = 1102, SESSION_UNAVAILABLE = 11` |
 | 登录业务返回非法错误码 | 1002 | `08 CD 08 10 0C` | `cmd = 1101, INTERNAL_ERROR = 12` |
 
-- 角色初始化、读取记录和启动进程分别设有 1 秒等待上限。登录收到错误码 15 时，当前连接仍处于 `connected`，原有在线连接不受影响。角色记录一旦写入就会保留，即使随后绑定失败，重试登录也会复用该记录。原注册错误码 13、14 保留不用。
+- 一次角色加载（含必要的初始化）最多等待 1 秒，启动角色进程另有 1 秒上限。启用 MySQL 后，断库、池满或数据库版本不匹配都会导致登录失败。登录收到错误码 15 时，当前连接仍处于 `connected`，原有在线连接不受影响。角色记录一旦写入就会保留，即使随后绑定失败，重试登录也会复用该记录。原注册错误码 13、14 保留不用。
 - 验证凭据最多等待 2 秒。角色确认与会话登记共用 1 秒期限，登出最多等待 1 秒。收到错误码 10 可在原连接稍后重试。收到 11 后丢弃本地登录状态，重新连接并登录。服务端依次发送错误包和关闭帧（码 `1011`），断网时不能保证两者都送达。
 - 错误码 12 表示业务返回值不符合约定。客户端可提示服务异常，避免自动重复提交。服务端记录命令号，便于定位对应的 handler。
 
@@ -267,13 +267,14 @@ card_game_server_app:start/2
        └─ wss → 同样的检查，再调用 gateway_tls:validate/2
                     ↓ 成功后
      card_game_server_sup:start_link/1
-       ├─ role_mgr:start_link/0
-       ├─ session_mgr:start_link/0
+       ├─ role_mgr:start_link/1（memory 或 mysql）
+       ├─ session_mgr:start_link/2
        ├─ role_sup:start_link/0
-       └─ Ranch 网关（由 gateway:child_spec/1 描述）
-             └─ transport/1 选择一组模块和套接字参数
-                   ├─ ws  → ranch_tcp + cowboy_clear
-                   └─ wss → ranch_ssl + cowboy_tls
+       ├─ Ranch 网关（由 gateway:child_spec/1 描述）
+       │     └─ transport/1 选择一组模块和套接字参数
+       │           ├─ ws  → ranch_tcp + cowboy_clear
+       │           └─ wss → ranch_ssl + cowboy_tls
+       └─ db_pool:start_link/1（仅启用 MySQL 时）
 ~~~
 
 [配置模块](../apps/card_game_server/src/core/card_game_server_config.erl) 只接受原子 `ws` 和 `wss`。WSS 分支在 `load_options([], Config)` 的通用成功分支之前，保证匹配到加密模式时先检查文件。失败时 `start/2` 把错误交回 OTP，顶层监督进程不会启动。默认配置是 WS，所以部署加密环境时必须明确设置 `transport`，只改端口号不会启用加密。

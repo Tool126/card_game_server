@@ -18,7 +18,7 @@ init([]) ->
 start_role(RoleId) ->
     start_role(RoleId, local).
 
-%% 登录路径必须等角色确认绑定后再解除启动定时器。连接中途退出也能回收新进程。
+%% 仅供验证通过的登录路径调用。绑定成功前保留启动定时器。
 -spec start_for_login(role_mgr:role_id()) -> {ok, pid()} | {error, 'ROLE_UNAVAILABLE'}.
 start_for_login(RoleId) ->
     case start_role(RoleId, login) of
@@ -33,10 +33,13 @@ start_role(RoleId, Mode) ->
         undefined -> {error, 'ROLE_UNAVAILABLE'};
         Sup ->
             maybe
-                {ok, Data} ?= role_mgr:load(RoleId),
+                {ok, Data} ?= role_data(RoleId, Mode),
                 start_child(Sup, Data, Mode)
             end
     end.
+
+role_data(RoleId, local) -> role_mgr:load(RoleId);
+role_data(RoleId, login) -> role_mgr:load_or_create(RoleId).
 
 start_child(Sup, #{role_id := RoleId} = Data, Mode) ->
     Ref = make_ref(),

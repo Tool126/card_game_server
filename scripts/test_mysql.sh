@@ -82,9 +82,12 @@ printf 'password=%s\n' "$admin_password" >> "$config"
 "$bin/mysqld" --defaults-file="$config" --daemonize
 export TEST_MYSQL_DIR="$work" TEST_MYSQL_BIN="$bin" TEST_MYSQL_PORT="$port"
 export ERL_CRASH_DUMP="$work/erl_crash.dump"
+scripts/generate_dev_certs.sh "$work/certs" >"$work/certs.log" 2>&1
 result=0
-erl -noshell -pa _build/test/lib/*/ebin _build/test/lib/card_game_server/test \
-    -s db_integration run -s init stop >"$work/test.log" 2>&1 || result=$?
+for test in run wss; do
+    erl -noshell -pa _build/test/lib/*/ebin _build/test/lib/card_game_server/test \
+        -s db_integration "$test" -s init stop >>"$work/test.log" 2>&1 || { result=$?; break; }
+done
 if grep -Fq -f <(printf '%s\n' "$CARD_GAME_DB_PASSWORD" "$admin_password") "$work/test.log"; then
     echo "Unexpected database password in test log" >&2
     exit 1

@@ -1,7 +1,7 @@
 %% 供服内模块使用。SQL 模板和参数分开传递，连接由池独占分配。
 -module(db).
 
--export([config/1, ready/0, query/2]).
+-export([config/1, ready/0, query/2, with_connection/2]).
 
 -spec config(term()) -> {ok, disabled | map()} | {error, {invalid_config, mysql, atom()}}.
 config(disabled) ->
@@ -43,20 +43,49 @@ ready() ->
         _ -> false
     end.
 
-%% 单条参数化语句。超时或连接断开时，调用方不能推断写操作没有提交。
--spec query(iodata(), list()) ->
-    ok | {ok, [binary()], [list()]} |
+-type result() :: ok | {ok, [binary()], [list()]} |
     {error, busy | unavailable | timeout | bad_request | {mysql, integer(), binary()}}.
-query(Sql, Params) when (is_binary(Sql) orelse is_list(Sql)), is_list(Params) ->
-    try iolist_to_binary(Sql) of
-        <<>> -> {error, bad_request};
+-type query_fun() :: fun((iodata(), list()) -> result()).
+
+%% 多条相关语句共用一条连接和一个超时预算。回调内的 Query 只在本次租用期间有效。
+%% 每条语句各自提交，禁止把回调当成事务或将 Query 带出回调。
+-spec with_connection(fun((query_fun()) -> term()), pos_integer()) -> term().
+with_connection(Fun, Timeout) when is_function(Fun, 1), is_integer(Timeout), Timeout > 0 ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    db_pool:run(fun(Conn) ->
+        Owner = self(),
+        Fun(fun
+            (Sql, Params) when self() =:= Owner, is_list(Params) ->
+                case erlang:monotonic_time(millisecond) < Deadline of
+                    true -> execute(Conn, template(Sql), Params);
+                    false -> {error, timeout}
+                end;
+            (_, _) -> {error, bad_request}
+        end)
+    end, Timeout);
+with_connection(_, _) ->
+    {error, bad_request}.
+
+%% 单条参数化语句。超时或连接断开时，调用方不能推断写操作没有提交。
+-spec query(iodata(), list()) -> result().
+query(Sql, Params) when is_list(Params) ->
+    case template(Sql) of
+        invalid -> {error, bad_request};
         Template -> db_pool:run(fun(Conn) -> execute(Conn, Template, Params) end, 1000)
-    catch
-        error:badarg -> {error, bad_request}
     end;
 query(_, _) ->
     {error, bad_request}.
 
+template(Sql) ->
+    try iolist_to_binary(Sql) of
+        <<>> -> invalid;
+        Template -> Template
+    catch
+        error:badarg -> invalid
+    end.
+
+execute(_, invalid, _) ->
+    {error, bad_request};
 execute(Conn, Sql, Params) ->
     %% reset_connection 会清除服务端预处理语句，不能复用驱动的自动语句缓存。
     Result = case mysql:prepare(Conn, Sql) of
