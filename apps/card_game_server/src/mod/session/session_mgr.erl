@@ -81,7 +81,7 @@ attach_role(RoleId, RolePid, Intent) ->
     end.
 
 -spec claim(role_mgr:role_id(), pid(), intent(), integer(), reference()) ->
-    {ok, reference(), integer()} | {error, common_pb:'ErrorCode'() | bad_request}.
+    {ok, reference(), integer(), pid()} | {error, common_pb:'ErrorCode'() | bad_request}.
 claim(RoleId, Conn, Intent, Deadline, Gate) ->
     case transition(Gate, ?PENDING, ?CLAIMING) of
         ok ->
@@ -239,7 +239,7 @@ register_binding(Id, Pid, Conn, Gate, Hash, ExpiresAt, #{bindings := Old, tokens
                     gate => Gate, hash => Hash, expires_at => ExpiresAt, timer => Timer},
         NewState = Clean#{bindings := Bindings#{Id => Binding}, tokens := Remaining#{Hash => Id},
                           monitors := Mons#{Ref => Id, RoleMon => Id}},
-        {reply, {ok, Ref, ExpiresAt}, NewState}
+        {reply, {ok, Ref, ExpiresAt, self()}, NewState}
     else
         true -> {reply, {error, 'AUTH_UNAVAILABLE'}, State};
         ?CANCELLED -> {reply, {error, 'AUTH_UNAVAILABLE'}, State};

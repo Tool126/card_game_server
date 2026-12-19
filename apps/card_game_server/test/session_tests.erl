@@ -203,6 +203,40 @@ verifier_failure_test() ->
         ?assertMatch({_, State}, send(1001, <<>>, State))
     end).
 
+%% 即使验证器把票据放进异常原因，日志也只应包含故障类别。
+credential_logging_test() ->
+    Ticket = <<"test-ticket-marker">>,
+    Token = binary:copy(<<"test-token-mark!">>, 2),
+    Login = <<10, (byte_size(Ticket)), Ticket/binary>>,
+    Resume = <<10, 32, Token/binary>>,
+    Markers = [Ticket, Token, packet(1101, Login), packet(1103, Resume)],
+    Patterns = binary:compile_pattern(Markers ++ [binary:encode_hex(B, lowercase) || B <- Markers]),
+    Filter = fun(Event, Owner) ->
+        Data = term_to_binary(Event),
+        case binary:match(Data, Patterns) of
+            nomatch -> ok;
+            _ -> Owner ! credential_logged
+        end,
+        case binary:match(Data, <<"Ticket verifier failed">>) of
+            nomatch -> ok;
+            _ -> Owner ! verifier_logged
+        end,
+        ignore
+    end,
+    ok = logger:add_primary_filter(session_log_test, {Filter, self()}),
+    try
+        with_online(fun(State, _Auth) ->
+            with_verifier(fun(Input) -> error({backend_failure, Input}) end, fun() ->
+                ?assertEqual({packet(1002, <<8,205,8,16,10>>), State}, send(1101, Login, State)),
+                ?assertEqual({packet(1002, <<8,207,8,16,16>>), State}, send(1103, Resume, State))
+            end)
+        end),
+        receive verifier_logged -> ok after 1000 -> error(missing_verifier_log) end,
+        receive credential_logged -> error(sensitive_log) after 0 -> ok end
+    after
+        ok = logger:remove_primary_filter(session_log_test)
+    end.
+
 %% 验证过程中连接异常退出，阻塞中的验证进程也必须自行结束。
 orphan_verifier_timeout_test() ->
     Parent = self(),

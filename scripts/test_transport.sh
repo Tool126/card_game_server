@@ -3,7 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 release=_build/prod/rel/card_game_server/lib
-test -d "$release" || { echo "Run rebar3 as prod release first" >&2; exit 1; }
+server=_build/prod/rel/card_game_server/bin/card_game_server
+test -x "$server" || { echo "Run rebar3 as prod release first" >&2; exit 1; }
+if find "$release/card_game_server-"*/ebin \( -name '*_tests.beam' -o -name '*_SUITE.beam' -o -name 'session_soak.beam' \) -print -quit | grep -q .; then
+    echo "Test code found in production release" >&2
+    exit 1
+fi
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 export TEST_CERT_DIR="$work/certs"
@@ -21,33 +26,51 @@ erl -noshell -pa "$release"/*/ebin -eval '
     Check(Cert, invalid_pem),
     Check(Other, key_mismatch),
     ok = gateway_tls:validate(Cert, Key),
+    {ok, [[{card_game_server, Wss}]]} = file:consult(filename:join(Dir, "sys.config")),
+    lists:foreach(fun({Mode, Options}) ->
+        Settings = [{listen_port, 0} | proplists:delete(listen_port, Options)],
+        Config = [{card_game_server, Settings}],
+        ok = file:write_file(filename:join(Dir, Mode ++ ".config"), io_lib:format("~p.~n", [Config]))
+    end, [{"ws", [{transport, ws}]}, {"wss", Wss}]),
     halt().'
 
 test_listener() (
     mode=$1
-    coproc SERVER { erl -noshell -pa "$release"/*/ebin -eval '
-        ok = application:load(card_game_server),
-        case init:get_plain_arguments() of
-            ["ws"] -> ok;
-            ["wss"] ->
-                File = filename:join(os:getenv("TEST_CERT_DIR"), "sys.config"),
-                {ok, [Config]} = file:consult(File),
-                ok = application:set_env(Config)
-        end,
-        ok = application:set_env(card_game_server, listen_port, 0),
-        {ok, _} = application:ensure_all_started(card_game_server),
-        io:format("~p~n", [ranch:get_port(gateway)]),
-        io:get_line(""),
-        ok = application:stop(card_game_server),
-        halt().' -extra "$mode"; }
-    pid=$SERVER_PID
-    trap 'echo stop >&"${SERVER[1]}"; wait "$pid"' EXIT
-    read -rt 15 port <&"${SERVER[0]}"
-    [[ "$port" =~ ^[0-9]+$ ]]
+    # 用独立节点名和临时配置启动实际的 release，避免操作已有开发节点。
+    export RELX_CONFIG_PATH="$TEST_CERT_DIR/$mode.config"
+    export VMARGS_PATH="$work/$mode.args"
+    export ERL_CRASH_DUMP="$work/$mode.dump"
+    umask 077
+    printf '%s\n' "-name transport_${mode}_$$_$RANDOM@127.0.0.1" "-setcookie $(openssl rand -hex 24)" \
+        "-kernel inet_dist_use_interface {127,0,0,1}" > "$VMARGS_PATH"
+    "$server" foreground > "$work/$mode.log" 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+    deadline=$((SECONDS + 20))
+    until port=$("$server" eval 'undefined = application:get_env(card_game_server, ticket_verifier), ranch:get_port(gateway).' 2>/dev/null) && [[ "$port" =~ ^[0-9]+$ ]]; do
+        if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= deadline )); then
+            echo "Release startup or verifier check failed ($mode)" >&2
+            exit 1
+        fi
+        sleep 0.2
+    done
     url="$mode://127.0.0.1:$port/ws"
     echo "Testing $url"
     NODE_EXTRA_CA_CERTS="$TEST_CERT_DIR/ca.crt" node scripts/check_transport.mjs "$url"
     NODE_EXTRA_CA_CERTS="$TEST_CERT_DIR/ca.crt" node scripts/protocol_smoke.mjs "$url"
+    "$server" stop
+    wait "$pid"
+    trap - EXIT
+    if grep -Eq -- '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' "$work/$mode.log"; then
+        echo "Private key in release log ($mode)" >&2
+        exit 1
+    fi
+    node --input-type=module -e '
+        import { createServer } from "node:net";
+        const server = createServer();
+        server.listen(Number(process.argv[1]), "127.0.0.1", () => server.close());
+    ' "$port"
+    echo "$mode release stopped and port released"
 )
 test_listener ws
 test_listener wss

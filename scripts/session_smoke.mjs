@@ -10,10 +10,11 @@ const sockets = [];
 const deadline = setTimeout(() => {
     console.error("Session smoke test timed out");
     process.exit(1);
-}, 15000);
+}, 25000);
 
 async function connect() {
     const socket = new WebSocket(address, "card-game.v2");
+    socket.addEventListener("error", () => { throw new Error("WSS connection failed"); });
     sockets.push(socket);
     socket.binaryType = "arraybuffer";
     await once(socket, "open");
@@ -69,12 +70,41 @@ function resumePacket(token) {
     return Buffer.concat([Buffer.from("2c0000004f042a000000000000000a20", "hex"), token]);
 }
 
+async function resume(client, token) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+        const reply = await exchange(client, resumePacket(token));
+        if (!reply.equals(Buffer.from(active, "hex"))) return readToken(reply, resumedA);
+        await delay(10);
+    }
+    assert.fail("previous connection still active");
+}
+
+async function checkIdleResume() {
+    const idle = await connect();
+    const token = await login(idle, loginA, successA);
+    const initial = await roleInfo(idle, 101);
+    assert.equal((await once(idle, "close"))[0].code, 1000);
+    const client = await connect();
+    const rotated = await resume(client, token);
+    assert.ok(!rotated.equals(token));
+    assert.deepEqual(await roleInfo(client, 101), initial);
+    const closed = once(client, "close");
+    client.close(1000);
+    await closed;
+    await request(await connect(), resumePacket(rotated), invalidToken);
+    console.log("WSS idle timeout allows resume, explicit close revokes it");
+}
+
 // Terminating the worker drops its socket without sending a WebSocket close frame.
 async function checkRecovery() {
-    const client = await connect();
+    const [original, client] = await Promise.all([connect(), connect()]);
+    const oldToken = await login(original, loginA, successA);
+    const initial = await roleInfo(original, 101);
+    const takeover = expectInvalidation(original, replaced, 4001);
     const worker = new Worker(`
         const { workerData, parentPort } = require("node:worker_threads");
         const ws = new WebSocket(workerData.address, "card-game.v2");
+        ws.onerror = () => { throw new Error("WSS worker connection failed"); };
         ws.binaryType = "arraybuffer";
         ws.onopen = () => ws.send(Buffer.from(workerData.loginA, "hex"));
         ws.onmessage = event => parentPort.postMessage(event.data);
@@ -83,32 +113,25 @@ async function checkRecovery() {
     try {
         const [data] = await once(worker, "message");
         token = readToken(Buffer.from(data), successA);
+        await takeover;
+        await request(client, resumePacket(oldToken), invalidToken);
         await request(client, resumePacket(token), active);
     } finally {
         await worker.terminate();
     }
-    let reply;
-    for (let attempt = 0; attempt < 50; attempt++) {
-        reply = await exchange(client, resumePacket(token));
-        if (!reply.equals(Buffer.from(active, "hex"))) break;
-        await delay(10);
-    }
-    const rotated = readToken(reply, resumedA);
+    const rotated = await resume(client, token);
     assert.ok(!rotated.equals(token));
-    await roleInfo(client, 101);
+    assert.deepEqual(await roleInfo(client, 101), initial);
     const peer = await connect();
     await request(peer, resumePacket(token), invalidToken);
     await request(peer, resumePacket(rotated), active);
     await request(client, logout, loggedOut);
     await request(peer, resumePacket(rotated), invalidToken);
-    const explicit = await login(peer, loginA, successA);
-    const closed = once(peer, "close");
-    peer.close(1000);
-    await closed;
-    const next = await connect();
-    await request(next, resumePacket(explicit), invalidToken);
-    next.close();
-    console.log("WSS transport loss, resume, rotation and logout passed");
+    const finalToken = await login(client, loginA, successA);
+    assert.deepEqual(await roleInfo(client, 101), initial);
+    await expectInvalidation(client, expired, 4002);
+    await request(peer, resumePacket(finalToken), invalidToken);
+    console.log("WSS takeover, transport loss, resume, rotation, logout, repeat login and expiry passed");
 }
 
 async function expectInvalidation(socket, expected, closeCode) {
@@ -139,7 +162,7 @@ async function roleInfo(socket, id, hex = query) {
 
 const startedAt = Math.floor(Date.now() / 1000);
 
-try {
+async function checkClients() {
     await checkRecovery();
     const [a, b] = await Promise.all([connect(), connect()]);
     await request(a, query, noSession);
@@ -166,21 +189,28 @@ try {
     assert.deepEqual(await roleInfo(b, 101), initial);
     await request(b, logout, loggedOut);
     await request(b, logout, "0f000000ea032a0000000000000008ce081007");
-    // First login for role 103 from two connections. Both succeed, only one keeps the session.
-    const c = await connect();
-    const messages = new Map([[b, []], [c, []]]);
-    for (const socket of [b, c]) {
+    // All contenders receive 1101. Exactly 19 then receive one 1105 and close.
+    const contenders = [b, ...await Promise.all(Array.from({ length: 19 }, connect))];
+    const messages = new Map();
+    const closedClients = new Set();
+    const losers = Promise.withResolvers();
+    for (const socket of contenders) {
+        messages.set(socket, []);
         socket.addEventListener("message", event => {
             const packet = Buffer.from(event.data);
             messages.get(socket).push(packet.subarray(0, 18).toString("hex"));
         });
+        socket.addEventListener("close", event => {
+            if (closedClients.size === contenders.length - 1) return;
+            assert.equal(event.code, 4001);
+            assert.deepEqual(messages.get(socket), [successC, replaced]);
+            closedClients.add(socket);
+            if (closedClients.size === contenders.length - 1) losers.resolve();
+        }, { once: true });
     }
-    const loser = Promise.race([once(b, "close"), once(c, "close")]);
-    await Promise.all([login(b, loginC, successC), login(c, loginC, successC)]);
-    const [event] = await loser;
-    assert.equal(event.code, 4001);
-    assert.deepEqual(messages.get(event.target), [successC, replaced]);
-    const winner = event.target === b ? c : b;
+    await Promise.all(contenders.map(socket => login(socket, loginC, successC)));
+    await losers.promise;
+    const [winner] = contenders.filter(socket => !closedClients.has(socket));
     assert.deepEqual(messages.get(winner), [successC]);
     await roleInfo(winner, 103);
     await request(winner, logout, loggedOut);
@@ -200,6 +230,11 @@ try {
     assert.deepEqual(await roleInfo(fresh, 102), beforeExpiry);
     await request(fresh, logout, loggedOut);
     console.log("WSS role failure, session expiry, 1104 pushes, close codes and fresh login passed");
+}
+
+try {
+    if (process.argv[3] === "idle") await checkIdleResume();
+    else await checkClients();
 } finally {
     for (const socket of sockets) socket.close();
     clearTimeout(deadline);

@@ -800,7 +800,7 @@ B 1001 -> 1001 42n
 
 ### 实验四，两个客户端登录同一账号
 
-在项目根目录运行 `rebar3 ct`。[session_SUITE.erl](../apps/card_game_server/test/session_SUITE.erl) 生成临时证书，用随机端口启动本机 WSS 服务。它只在测试期间提供三个合成账号，随后运行 [session_smoke.mjs](../scripts/session_smoke.mjs)。正式包缺少验证器时，合法格式的 WSS 登录请求会得到 `AUTH_UNAVAILABLE`。普通 WS 上登录会得到 `WSS_REQUIRED`。
+在项目根目录运行 `rebar3 ct`。[session_SUITE.erl](../apps/card_game_server/test/session_SUITE.erl) 生成临时证书，用随机端口启动本机 WSS 服务。其中 `clients/1` 提供三个合成账号，运行 [session_smoke.mjs](../scripts/session_smoke.mjs)。正式包缺少验证器时，合法格式的 WSS 登录请求会得到 `AUTH_UNAVAILABLE`。普通 WS 上登录会得到 `WSS_REQUIRED`。
 
 A 和 B 先分别用测试凭据登录角色 101 和 102。新老玩家都发 `1101`。以 A 为例，服务端依次执行以下操作。
 
@@ -811,13 +811,15 @@ session:login/2
   → role_sup:start_for_login(101) 启动或复用角色进程 P
   → session_mgr:bind(101, P)      连接向 P 发起绑定
   → role:handle_call/3            P 确认自己管理 101
-  → session_mgr:claim/5           P 请求管理器登记，收到绑定引用和绝对截止时间
+  → session_mgr:claim/5           P 登记成功，收到绑定引用、绝对截止时间和管理器 PID
   → 返回 1101                     客户端读到 role_id = 101 和恢复凭据
 ~~~
 
 A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可以用请求编号 42。A 的连接状态里记着角色进程 P，B 的连接状态里记着另一个 PID。各自的 `role_handler:handle/3` 调用 `role:query/1`，由角色进程核对发起调用的连接 PID、角色 ID、绑定引用和会话有效期。A 收到 `Player101`，B 收到 `Player102`。普通查询不用排队经过全服共用的 `session_mgr`。
 
-脚本还会让 B 和 C 同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。两条连接都能收到登录成功，随后先完成绑定的连接会收到顶号通知，只有最后一条仍然在线。
+还有一个容易忽略的时间差。假设登记时 `session_mgr` 的 PID 是 M1。M1 崩溃后，监督进程需要一点时间才能关掉旧连接和角色进程 P。这时 A 又发来 `2001`，P 手里还握着上次的绑定引用。P 会用 `whereis(session_mgr)` 查一下现在的管理器。查不到，或者查到的已经是 M2，P 就返回 `INVALID_STATE`。这个检查只读本机进程注册表。
+
+脚本还会让 20 条连接同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。20 条连接先后收到登录成功，其中 19 条随后各收到一次 `1105` 并关闭。最后完成绑定的连接可以查询 103 并正常登出。
 
 假设 A 已登录账号 101，B 也想登录这个账号。
 
@@ -904,4 +906,6 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 2. **想知道某个协议为什么没有进入业务函数，先看哪里？** 先看有没有握手成功、是否收到 `1002`。如果原因为 `UNKNOWN_COMMAND`，先查 `.proto` 是否定义并编译了该命令，再查对应组的 `handle/3` 有没有匹配这条命令。如果原因为 `MALFORMED_MESSAGE`，查客户端发出的正文和 `.proto` 定义是否一致。
 3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 路由，在 `network.erl` 实现对应业务函数，同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
 
-当前可以用合成账号完成首次登录自动建角、绑定角色进程、查询、接管、登出、会话失效通知和断线恢复。**下一步是阶段联调与验收。** 详见[实施计划](implementation-plan.md)。
+[阶段 3 联调记录](session-plan.md#批次-10-阶段联调与验收)列出了接管、掉线、恢复、失效、回收和重启的检查结果。想跟着看进程数量的变化，可以按 [README](../README.md#回归与本机负载测试) 运行负载测试，在 Common Test 的 `session_suite.load.html` 中搜索 `active=`。玩家掉线后，在线数减少，待恢复数增加，角色进程还在。登出后两种会话数和角色进程数都归零，角色记录仍在 `role_mgr` 的内存里。
+
+**下一步是阶段 4 的 MySQL 持久化。** 详见[实施计划](implementation-plan.md#后续批次)。

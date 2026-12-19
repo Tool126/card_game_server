@@ -1,24 +1,13 @@
 %% 在独立的本机 WSS 监听器上运行真实客户端。验证器只随测试编译。
 -module(session_SUITE).
 
--export([all/0, clients/1, readiness/1, repeated_restart/1, role_restart/1, role_binding/1, node_restart/1]).
+-export([all/0, clients/1, idle_resume/1, load/1, readiness/1, repeated_restart/1, role_restart/1,
+         role_binding/1, role_sup_restart/1, node_restart/1, shutdown/1]).
 
-all() -> [clients, readiness, repeated_restart, role_restart, role_binding, node_restart].
+all() -> [clients, idle_resume, load, readiness, repeated_restart, role_restart, role_sup_restart,
+          role_binding, node_restart, shutdown].
 
 clients(Config) ->
-    %% Common Test 运行时工作目录是日志目录，按测试源码位置寻找项目脚本。
-    Source = proplists:get_value(source, ?MODULE:module_info(compile)),
-    Scripts = filename:join([filename:dirname(Source), "../../../scripts"]),
-    CertDir = filename:join(proplists:get_value(priv_dir, Config), "certs"),
-    try
-        run(filename:join(Scripts, "generate_dev_certs.sh"), [CertDir], []),
-        {ok, [[{card_game_server, Options}]]} = file:consult(filename:join(CertDir, "sys.config")),
-        run_clients(Scripts, CertDir, Options)
-    after
-        ok = file:del_dir_r(CertDir)
-    end.
-
-run_clients(Scripts, CertDir, Options) ->
     Verify = fun
         (<<"alpha">>) -> {ok, 101};
         (<<"beta">>) -> {ok, 102};
@@ -27,36 +16,147 @@ run_clients(Scripts, CertDir, Options) ->
         (_) -> {error, invalid_ticket}
     end,
     %% 覆盖真实会话时钟，给前面的慢验证用例留出时间。
-    Settings = [{ticket_verifier, Verify}, {listen_port, 0}, {session_lifetime_ms, 5000}
-                | proplists:delete(listen_port, Options)],
-    ok = application:load(card_game_server),
-    try
-        ok = application:set_env([{card_game_server, Settings}]),
-        {ok, Started} = application:ensure_all_started(card_game_server),
-        try
-            Url = "wss://127.0.0.1:" ++ integer_to_list(ranch:get_port(gateway)) ++ "/ws",
-            run(os:find_executable("node"), [filename:join(Scripts, "session_smoke.mjs"), Url],
-                [{"NODE_EXTRA_CA_CERTS", filename:join(CertDir, "ca.crt")}]),
-            #{bindings := Bindings, monitors := Monitors, tokens := Tokens} = sys:get_state(session_mgr),
-            0 = map_size(Tokens),
-            0 = map_size(Bindings),
-            0 = map_size(Monitors),
-            {ok, #{role_id := 101, name := <<"Player101">>}} = role_mgr:load(101),
-            {ok, #{role_id := 102, name := <<"Player102">>}} = role_mgr:load(102),
-            {ok, #{role_id := 103, name := <<"Player103">>}} = role_mgr:load(103),
-            3 = map_size(sys:get_state(role_mgr)),
-            await_no_roles(erlang:monotonic_time(millisecond) + 2000)
-        after
-            lists:foreach(fun application:stop/1, lists:reverse(Started))
+    with_wss(Config, Verify, [{session_lifetime_ms, 5000}], fun(Scripts, Url, Env) ->
+        run(os:find_executable("node"), [filename:join(Scripts, "session_smoke.mjs"), Url], Env),
+        #{bindings := Bindings, monitors := Monitors, tokens := Tokens} = sys:get_state(session_mgr),
+        0 = map_size(Tokens),
+        0 = map_size(Bindings),
+        0 = map_size(Monitors),
+        {ok, #{role_id := 101, name := <<"Player101">>}} = role_mgr:load(101),
+        {ok, #{role_id := 102, name := <<"Player102">>}} = role_mgr:load(102),
+        {ok, #{role_id := 103, name := <<"Player103">>}} = role_mgr:load(103),
+        3 = map_size(sys:get_state(role_mgr)),
+        await_no_roles(erlang:monotonic_time(millisecond) + 2000)
+    end).
+
+%% 服务端因空闲关闭时允许恢复。客户端主动关闭时即使关闭码相同也应撤权。
+idle_resume(Config) ->
+    Verify = fun(<<"alpha">>) -> {ok, 101} end,
+    with_wss(Config, Verify, [{websocket_idle_timeout, 1000}], fun(Scripts, Url, Env) ->
+        run(os:find_executable("node"), [filename:join(Scripts, "session_smoke.mjs"), Url, "idle"], Env),
+        checkpoint(<<"empty">>, 1, #{})
+    end).
+
+%% 默认跑 100 条真实 WSS 连接。较大规模的本机验收单独启用。
+load(Config) ->
+    Verify = fun
+        (<<Id:16>>) when Id > 0, Id =< 1000 -> {ok, Id};
+        (_) -> {error, invalid_ticket}
+    end,
+    Counts = case os:getenv("SESSION_LOAD_FULL") of
+        "1" -> [100, 500, 1000];
+        _ -> [100]
+    end,
+    with_wss(Config, Verify, [{session_lifetime_ms, 120000}], fun(Scripts, Url, Env) ->
+        lists:foreach(fun(N) ->
+            Args = [filename:join(Scripts, "session_load.mjs"), Url, integer_to_list(N)],
+            Port = start_port(os:find_executable("node"), Args, Env),
+            try
+                load_steps(Port, N, [<<"active">>, <<"detached">>, <<"restored">>, <<"empty">>], #{})
+            after
+                close_port(Port)
+            end
+        end, Counts)
+    end).
+
+load_steps(Port, N, Steps, Previous) ->
+    receive
+        {Port, {data, {eol, <<"CHECK ", Phase/binary>>}}} ->
+            [Phase | Rest] = Steps,
+            State = checkpoint(Phase, N, Previous),
+            true = port_command(Port, <<"ok\n">>),
+            load_steps(Port, N, Rest, State);
+        {Port, {data, {_, Data}}} ->
+            ct:log("~ts", [Data]),
+            load_steps(Port, N, Steps, Previous);
+        {Port, {exit_status, 0}} when Steps =:= [] -> ok;
+        {Port, {exit_status, Code}} -> ct:fail({load_exit, Code, Steps})
+    after 60000 -> ct:fail({load_timeout, Steps})
+    end.
+
+checkpoint(Phase, N, Previous) ->
+    Count = case Phase of <<"empty">> -> 0; _ -> N end,
+    Detached = case Phase of <<"detached">> -> N; _ -> 0 end,
+    Expected = case Detached of 0 -> active; _ -> detached end,
+    await_sessions(Count, Detached, erlang:monotonic_time(millisecond) + 10000),
+    #{bindings := B, monitors := M, tokens := T} = sys:get_state(session_mgr),
+    Count = map_size(T),
+    MonitorCount = 2 * Count - Detached,
+    MonitorCount = map_size(M),
+    {monitors, Monitors} = process_info(whereis(session_mgr), monitors),
+    MonitorCount = length(Monitors),
+    Children = supervisor:which_children(role_sup),
+    Count = length(Children),
+    N = map_size(sys:get_state(role_mgr)),
+    lists:foreach(fun({Id, Pid, worker, [role]}) ->
+        #{Id := #{role := Pid, phase := Expected, timer := Timer, hash := Hash}} = B,
+        Id = maps:get(Hash, T),
+        true = is_integer(erlang:read_timer(Timer))
+    end, Children),
+    maps:foreach(fun(Id, #{role := Role, timer := Timer, ref := Ref, hash := Hash}) ->
+        false = erlang:read_timer(Timer),
+        case Phase of
+            <<"empty">> -> false = is_process_alive(Role);
+            <<"detached">> -> #{Id := #{role := Role, ref := Ref, hash := Hash}} = B;
+            <<"restored">> ->
+                #{Id := #{role := Role, ref := NewRef, hash := NewHash}} = B,
+                true = Ref =/= NewRef andalso Hash =/= NewHash
         end
+    end, Previous),
+    ct:log("~s active=~p detached=~p roles=~p monitors=~p memory_bytes=~p",
+        [Phase, Count - Detached, Detached, Count, MonitorCount, erlang:memory(total)]),
+    B.
+
+await_sessions(Count, Detached, Deadline) ->
+    #{bindings := B} = sys:get_state(session_mgr),
+    Waiting = length([ok || #{phase := detached} <- maps:values(B)]),
+    Roles = proplists:get_value(active, supervisor:count_children(role_sup)),
+    case {map_size(B), Waiting, Roles} of
+        {Count, Detached, Count} -> ok;
+        Actual ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(10), await_sessions(Count, Detached, Deadline);
+                false -> ct:fail({session_counts, Actual})
+            end
+    end.
+
+with_wss(Config, Verify, Overrides, Test) ->
+    %% Common Test 运行时工作目录是日志目录，按测试源码位置寻找项目脚本。
+    Source = proplists:get_value(source, ?MODULE:module_info(compile)),
+    Scripts = filename:join([filename:dirname(Source), "../../../scripts"]),
+    %% ssl 按文件路径缓存 PEM。同一虚拟机中的下一组证书必须使用新路径。
+    Name = "certs-" ++ integer_to_list(erlang:unique_integer([positive])),
+    CertDir = filename:join(proplists:get_value(priv_dir, Config), Name),
+    try
+        run(filename:join(Scripts, "generate_dev_certs.sh"), [CertDir], []),
+        {ok, [[{card_game_server, Options}]]} = file:consult(filename:join(CertDir, "sys.config")),
+        Settings = [{ticket_verifier, Verify} | Overrides ++ Options],
+        with_gateway(Settings, fun() ->
+            Url = "wss://127.0.0.1:" ++ integer_to_list(ranch:get_port(gateway)) ++ "/ws",
+            Test(Scripts, Url, [{"NODE_EXTRA_CA_CERTS", filename:join(CertDir, "ca.crt")}])
+        end)
     after
-        application:unload(card_game_server)
+        case file:del_dir_r(CertDir) of
+            ok -> ok;
+            {error, enoent} -> ok
+        end
     end.
 
 run(Program, Args, Env) ->
-    Port = open_port({spawn_executable, Program},
-        [{args, Args}, {env, Env}, exit_status, stderr_to_stdout, binary, {line, 4096}]),
-    collect(Port).
+    Port = start_port(Program, Args, Env),
+    try collect(Port)
+    after close_port(Port)
+    end.
+
+start_port(Program, Args, Env) ->
+    open_port({spawn_executable, Program},
+        [{args, Args}, {env, Env}, exit_status, stderr_to_stdout, binary, {line, 4096}]).
+
+close_port(Port) ->
+    %% 外部进程可能已在等待下一条消息时退出。
+    try port_close(Port)
+    catch error:badarg -> ok
+    end.
 
 collect(Port) ->
     receive
@@ -69,7 +169,6 @@ collect(Port) ->
         {Port, {exit_status, 0}} -> ok;
         {Port, {exit_status, Code}} -> ct:fail({exit_status, Code})
     after 30000 ->
-        port_close(Port),
         ct:fail(timeout)
     end.
 
@@ -94,27 +193,91 @@ role_restart(_Config) ->
         Sup = whereis(card_game_server_sup),
         ok = role_mgr:ensure_role(101),
         {ok, Role} = role_sup:start_role(101),
-        {ok, _, Token} = session_mgr:bind(101, Role),
+        {ok, Ref, Token} = session_mgr:bind(101, Role),
+        Auth = #{phase => authenticated, role_id => 101, role_pid => Role, binding_ref => Ref},
+        {ok, #{role_id := 101}} = role:query(Auth),
         Manager = whereis(role_mgr),
         Session = whereis(session_mgr),
         RoleSup = whereis(role_sup),
         Gateway = gateway_pid(Sup),
-        exit(Session, kill),
-        await_restart(Sup, Session, Gateway, erlang:monotonic_time(millisecond) + 3000),
+        %% 在监督树还来不及重启网关时，旧连接也不能继续使用缓存的身份。
+        Monitor = monitor(process, Session),
+        ok = sys:suspend(Sup),
+        try
+            exit(Session, kill),
+            receive {'DOWN', Monitor, process, Session, killed} -> ok after 2000 -> ct:fail(manager_alive) end,
+            {error, 'INVALID_STATE'} = role:query(Auth)
+        after
+            sys:resume(Sup)
+        end,
+        await_restart(Sup, session_mgr, Session, Gateway, erlang:monotonic_time(millisecond) + 3000),
         false = is_process_alive(Role),
         false = is_process_alive(RoleSup),
+        200 = status("/health/ready"),
         {error, 'INVALID_RESUME_TOKEN'} = session:resume(Token, session:connected(#{transport => wss})),
         Manager = whereis(role_mgr),
         {ok, NewRole} = role_sup:start_role(101),
         NewSession = whereis(session_mgr),
         NewGateway = gateway_pid(Sup),
         exit(Manager, kill),
-        await_restart(Sup, NewSession, NewGateway, erlang:monotonic_time(millisecond) + 3000),
+        await_restart(Sup, session_mgr, NewSession, NewGateway, erlang:monotonic_time(millisecond) + 3000),
         false = is_process_alive(NewRole),
         {error, not_found} = role_mgr:load(101),
         200 = status("/health/ready"),
         ok
     end).
+
+%% role_sup 崩溃时前面的管理器保持原 PID。检查在线和待恢复两类绑定。
+role_sup_restart(_Config) ->
+    with_gateway(fun() ->
+        Sup = whereis(card_game_server_sup),
+        Gateway = gateway_pid(Sup),
+        Roles = whereis(role_mgr),
+        Sessions = whereis(session_mgr),
+        Old = whereis(role_sup),
+        {ok, Ref, OnlineToken} = bind_role(101),
+        Parent = self(),
+        spawn_link(fun() -> Parent ! {bound, bind_role(102)} end),
+        Token = receive {bound, {ok, _, T}} -> T after 2000 -> ct:fail(no_login) end,
+        await_sessions(2, 1, erlang:monotonic_time(millisecond) + 2000),
+        #{bindings := B} = sys:get_state(Sessions),
+        Records = sys:get_state(Roles),
+        exit(Old, kill),
+        await_restart(Sup, role_sup, Old, Gateway, erlang:monotonic_time(millisecond) + 3000),
+        Roles = whereis(role_mgr),
+        Sessions = whereis(session_mgr),
+        receive {role_down, Ref} -> ok after 1500 -> ct:fail(no_role_down) end,
+        checkpoint(<<"empty">>, 2, B),
+        Records = sys:get_state(Roles),
+        {error, 'INVALID_RESUME_TOKEN'} = session_mgr:resume(OnlineToken),
+        {error, 'INVALID_RESUME_TOKEN'} = session_mgr:resume(Token),
+        200 = status("/health/ready"),
+        {ok, NewRef, _} = bind_role(101),
+        ok = session_mgr:logout(NewRef)
+    end).
+
+bind_role(Id) ->
+    ok = role_mgr:ensure_role(Id),
+    {ok, Pid} = role_sup:start_for_login(Id),
+    session_mgr:bind(Id, Pid).
+
+%% 停服时保留活动会话和待恢复会话，检查监督树退出、定时器撤销与端口释放。
+shutdown(_Config) ->
+    {Port, Pids, Timers} = with_gateway(fun() ->
+        {ok, _, _} = bind_role(101),
+        Parent = self(),
+        spawn_link(fun() -> {ok, _, _} = bind_role(102), Parent ! bound end),
+        receive bound -> ok after 2000 -> ct:fail(no_login) end,
+        await_sessions(2, 1, erlang:monotonic_time(millisecond) + 2000),
+        #{bindings := B} = sys:get_state(session_mgr),
+        Services = [whereis(Name) || Name <- [role_mgr, session_mgr, role_sup, card_game_server_sup]],
+        {ranch:get_port(gateway), Services ++ [maps:get(role, V) || V <- maps:values(B)],
+            [maps:get(timer, V) || V <- maps:values(B)]}
+    end),
+    lists:foreach(fun(Pid) -> false = is_process_alive(Pid) end, Pids),
+    lists:foreach(fun(Timer) -> false = erlang:read_timer(Timer) end, Timers),
+    {ok, Listener} = gen_tcp:listen(Port, [{ip, {127,0,0,1}}, {reuseaddr, true}]),
+    ok = gen_tcp:close(Listener).
 
 repeated_restart(_Config) ->
     with_gateway(fun() ->
@@ -126,7 +289,7 @@ repeated_restart(_Config) ->
             exit(Old, kill),
             receive {'DOWN', Monitor, process, Old, killed} -> ok after 2000 -> ct:fail(manager_alive) end,
             %% 获取子进程列表与监督进程的重启处理同步。
-            await_restart(Sup, Old, OldGateway, erlang:monotonic_time(millisecond) + 3000),
+            await_restart(Sup, session_mgr, Old, OldGateway, erlang:monotonic_time(millisecond) + 3000),
             200 = status("/health/ready")
         end, [first, second])
     end).
@@ -135,22 +298,26 @@ gateway_pid(Sup) ->
     {_, Pid, _, _} = lists:keyfind({ranch_embedded_sup, gateway}, 1, supervisor:which_children(Sup)),
     Pid.
 
-await_restart(Sup, Old, OldGateway, Deadline) ->
+await_restart(Sup, Service, Old, OldGateway, Deadline) ->
     Gateway = gateway_pid(Sup),
-    Manager = whereis(session_mgr),
+    Manager = whereis(Service),
     case is_pid(Manager) andalso Manager =/= Old andalso is_pid(Gateway) andalso Gateway =/= OldGateway of
         true -> ok;
         false ->
             case erlang:monotonic_time(millisecond) < Deadline of
-                true -> erlang:yield(), await_restart(Sup, Old, OldGateway, Deadline);
+                true -> erlang:yield(), await_restart(Sup, Service, Old, OldGateway, Deadline);
                 false -> ct:fail(restart_timeout)
             end
     end.
 
 with_gateway(Test) ->
+    with_gateway([], Test).
+
+with_gateway(Options, Test) ->
     ok = application:load(card_game_server),
     try
-        ok = application:set_env(card_game_server, listen_port, 0),
+        Settings = [{listen_port, 0} | proplists:delete(listen_port, Options)],
+        ok = application:set_env([{card_game_server, Settings}]),
         {ok, Started} = application:ensure_all_started(card_game_server),
         try Test()
         after lists:foreach(fun application:stop/1, lists:reverse(Started))

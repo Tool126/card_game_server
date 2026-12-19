@@ -104,6 +104,26 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 `/health/live` 检查 HTTP 接入。`/health/ready` 依次检查 `session_mgr`、`role_mgr`、`role_sup`，每项最多等待 200 毫秒，任一缺失或超时返回 HTTP 503。就绪检查不校验账号验证器。
 
-运行 `rebar3 ct` 即可用合成账号验证并发首次登录、角色查询、顶号、失效推送、意外断线恢复、节点重启与角色回收。测试自行启动临时 WSS 服务，注入测试验证器，调用 [session_smoke.mjs](scripts/session_smoke.mjs)，结束后停止服务并清理证书。正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
+运行 `rebar3 ct` 会用临时证书、随机端口和合成身份启动本机 WSS 服务。[session_smoke.mjs](scripts/session_smoke.mjs) 验证并发首次登录、角色查询、接管、失效、断网和空闲超时后的恢复。[session_load.mjs](scripts/session_load.mjs) 默认使用 100 条连接，服务端同步检查绑定、角色进程、监控和定时器。Common Test 还覆盖监督树重启、就绪检查与停机回收。
 
-完整回归可运行 `rebar3 do clean, compile, eunit`、`rebar3 ct`、`rebar3 as prod release`、`scripts/test_transport.sh`。集成测试会自行生成临时 CA，在随机端口依次启动 WS 和 WSS，结束后清理临时文件。
+正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
+
+### 回归与本机负载测试
+
+~~~sh
+rebar3 do clean, compile, eunit
+rebar3 ct
+rebar3 as prod release
+scripts/test_transport.sh
+~~~
+
+最后一步使用发行包启动脚本，分别启动 WS 和 WSS，检查协议、登录拒绝、临时证书和停止后的端口释放。需要 Node.js 22+、Bash 和 OpenSSL。
+
+下列两项可独立运行。第一项用真实 WSS 分档测试 100、500、1000 条连接，请预留足够的文件描述符。第二项在独立 Erlang 虚拟机中直接调用会话业务函数，约 10 分钟完成 1000 轮登录、掉线、恢复、查询、登出。测量方式和结果见[批次 10 验收记录](docs/session-plan.md#批次-10-阶段联调与验收)。
+
+~~~sh
+SESSION_LOAD_FULL=1 rebar3 ct --suite=apps/card_game_server/test/session_SUITE --case=load
+
+rebar3 as test compile
+erl -noshell -pa _build/test/lib/*/ebin _build/test/lib/card_game_server/test -s session_soak run -s init stop
+~~~

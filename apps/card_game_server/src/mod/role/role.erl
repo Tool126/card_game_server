@@ -76,9 +76,9 @@ init({Data, Ref}) ->
 handle_call({attach, RoleId, Intent, Deadline, Gate}, {Conn, _}, #{data := #{role_id := RoleId}} = State)
         when is_integer(Deadline), is_reference(Gate), is_pid(Conn), node(Conn) =:= node() ->
     case session_mgr:claim(RoleId, Conn, Intent, Deadline, Gate) of
-        {ok, Ref, ExpiresAt} ->
+        {ok, Ref, ExpiresAt, Manager} ->
             NewState = confirm_start(State),
-            Binding = #{conn => Conn, ref => Ref, gate => Gate, expires_at => ExpiresAt},
+            Binding = #{conn => Conn, ref => Ref, gate => Gate, expires_at => ExpiresAt, manager => Manager},
             {reply, {ok, Ref}, NewState#{binding => Binding}};
         {error, 'SESSION_UNAVAILABLE'} = Error ->
             {stop, normal, Error, State};
@@ -88,12 +88,13 @@ handle_call({attach, RoleId, Intent, Deadline, Gate}, {Conn, _}, #{data := #{rol
 handle_call({attach, _RoleId, _Intent, _Deadline, _Gate}, _From, State) ->
     {reply, {error, 'ROLE_UNAVAILABLE'}, State};
 handle_call({query, RoleId, Ref}, {Conn, _},
-        #{binding := #{conn := Conn, ref := Ref, gate := Gate, expires_at := ExpiresAt},
+        #{binding := #{conn := Conn, ref := Ref, gate := Gate, expires_at := ExpiresAt, manager := Manager},
           data := #{role_id := RoleId} = Data} = State) ->
-    %% 管理器的定时消息可能还在排队，必须在角色实际执行请求时再判断。
-    case not session_mgr:active(Gate) orelse session:expired(erlang:monotonic_time(millisecond), ExpiresAt) of
-        true -> {reply, {error, 'INVALID_STATE'}, State};
-        false -> {reply, {ok, Data}, State}
+    %% 管理器异常退出时来不及撤销 Gate，监督树关闭旧连接前也必须拒绝查询。
+    case whereis(session_mgr) =:= Manager andalso session_mgr:active(Gate)
+            andalso not session:expired(erlang:monotonic_time(millisecond), ExpiresAt) of
+        true -> {reply, {ok, Data}, State};
+        false -> {reply, {error, 'INVALID_STATE'}, State}
     end;
 handle_call({query, _, _}, _From, State) ->
     {reply, {error, 'INVALID_STATE'}, State};

@@ -323,6 +323,7 @@ resume_rotation_and_stale_events_test() ->
 
 %% 阻塞角色邮箱，让所有竞争者都通过第一次查找，再放行提交。
 concurrent_resume_test() ->
+    Count = 20,
     with_detached(fun(Token, _, #{role := Role}) ->
         Parent = self(),
         ok = sys:suspend(Role),
@@ -337,15 +338,15 @@ concurrent_resume_test() ->
                     end;
                 {error, Code} -> Parent ! {result, self(), Code}
             end
-        end) || _ <- lists:seq(1, 8)],
+        end) || _ <- lists:seq(1, Count)],
         try
-            await_calls(Role, 8, erlang:monotonic_time(millisecond) + 800)
+            await_calls(Role, Count, erlang:monotonic_time(millisecond) + 800)
         after
             sys:resume(Role)
         end,
         Results = [receive {result, C, R} -> {C, R} after 1500 -> error(no_reply) end || C <- Clients],
         [Winner] = [C || {C, ok} <- Results],
-        ?assertEqual(7, length([C || {C, 'INVALID_RESUME_TOKEN'} <- Results])),
+        ?assertEqual(Count - 1, length([C || {C, 'INVALID_RESUME_TOKEN'} <- Results])),
         Winner ! done,
         receive logged_out -> ok after 1500 -> error(no_logout) end,
         ?assertEqual(empty_sessions(), sys:get_state(session_mgr))
