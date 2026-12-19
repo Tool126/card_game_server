@@ -106,7 +106,7 @@ card_game_server_sup
 
 ## 4. 分批实施与验收
 
-批次 1～10 已完成。下一步按[总计划](implementation-plan.md#后续批次)进入阶段 4，先准备隔离的 MySQL 环境和角色表。
+批次 1～10 已完成。阶段 4 的 [MySQL 基础设施](mysql.md) 已完成，后续角色加载与持久化安排见[总计划](implementation-plan.md#后续批次)。
 
 ### 批次 1 连接状态与校验入口
 
@@ -257,4 +257,4 @@ scripts/test_transport.sh
 
 专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103 已支持断线恢复，1106 已移除并返回 `UNKNOWN_COMMAND`。客户端以非零请求编号发送 1104、1105 返回 `INVALID_DIRECTION`。
 
-每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。尚未引入数据库迁移。若进入阶段 4，先用同一套契约测试验证 MySQL 版本，再单独验收并发建角、事务失败、重启读取和写入结果不确定时的重试。
+每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。批次 11 的 SQL 仅在独立测试库验证。批次 12 开始复用同一套契约测试验证 MySQL 版本，再单独验收并发建角、事务失败、重启读取和写入结果不确定时的重试。

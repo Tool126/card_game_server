@@ -19,7 +19,12 @@ start_link(Config) ->
         Config
     ).
 
-init(#{session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
+init(#{mysql := Mysql, session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
+    %% 可选的池放在 rest_for_one 末尾。池重启不影响内存角色与已有连接。
+    Database = case Mysql of
+        disabled -> [];
+        _ -> [#{id => db_pool, start => {db_pool, start_link, [Mysql]}}]
+    end,
     %% 会话登记丢失后必须一并重启网关，避免旧连接沿用缓存的身份
     Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
     Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime, Window]}},
@@ -28,4 +33,4 @@ init(#{session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Co
     Listener = gateway:child_spec(Config),
     %% 允许短时间内恢复多次，持续崩溃则向上报告失败。
     Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
-    {ok, {Flags, [Roles, Sessions, RoleSup, Listener]}}.
+    {ok, {Flags, [Roles, Sessions, RoleSup, Listener] ++ Database}}.

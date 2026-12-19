@@ -64,3 +64,42 @@ largest_login_fits_test() ->
     check_config([{websocket_max_message_size, Size - 1}], fun(Result) ->
         ?assertEqual({error, {invalid_config, websocket_max_message_size, Size - 1}}, Result)
     end).
+
+mysql_config_test() ->
+    Name = "CARD_GAME_DB_PASSWORD",
+    Saved = os:getenv(Name),
+    Basic = #{user => "game", database => "card_game"},
+    try
+        true = os:unsetenv(Name),
+        check_config([], fun(Result) -> ?assertMatch({ok, #{mysql := disabled}}, Result) end),
+        ?assertEqual({error, {invalid_config, mysql, missing_password}}, db:config(Basic)),
+        true = os:putenv(Name, "test-only-marker"),
+        {ok, Options} = db:config(Basic),
+        ?assertEqual(Basic#{host => "127.0.0.1", port => 3306, pool_size => 4}, Options),
+        check_config([{mysql, Basic}], fun(Result) ->
+            ?assertMatch({ok, #{mysql := Options}}, Result)
+        end),
+        ?assertMatch({ok, #{pool_size := 32}}, db:config(Basic#{pool_size => 32})),
+        lists:foreach(fun({Config, Reason}) ->
+            ?assertEqual({error, {invalid_config, mysql, Reason}}, db:config(Config))
+        end, [
+            {true, expected_map}, {#{}, user}, {#{user => "game"}, database},
+            {Basic#{user => ""}, user}, {Basic#{database => <<"game">>}, database},
+            {Basic#{host => "bad host"}, host}, {Basic#{port => 0}, port},
+            {Basic#{port => 65536}, port}, {Basic#{pool_size => 1.5}, pool_size},
+            {Basic#{pool_size => 0}, pool_size}, {Basic#{pool_size => 33}, pool_size},
+            {Basic#{password => "test-only-marker"}, unknown_option}
+        ])
+    after
+        case Saved of
+            false -> os:unsetenv(Name);
+            _ -> os:putenv(Name, Saved)
+        end
+    end.
+
+mysql_disabled_test() ->
+    ?assertNot(db:ready()),
+    ?assertEqual({error, unavailable}, db:query(<<"SELECT 1">>, [])),
+    ?assertEqual({error, bad_request}, db:query(<<>>, [])),
+    ?assertEqual({error, bad_request}, db:query([bad_sql], [])),
+    ?assertEqual({error, bad_request}, db:query(<<"SELECT ?">>, bad_params)).

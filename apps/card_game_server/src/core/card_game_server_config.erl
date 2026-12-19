@@ -15,7 +15,10 @@ load() ->
         {session_resume_window_ms, fun valid_session_lifetime/1},
         {websocket_max_message_size, fun valid_message_size/1}
     ],
-    load_options(Options, #{}).
+    maybe
+        {ok, Mysql} ?= db:config(application:get_env(card_game_server, mysql, disabled)),
+        load_options(Options, #{mysql => Mysql})
+    end.
 
 %% 配置为 WSS 时需要检查证书和私钥
 load_options([], #{transport := wss} = Config) ->

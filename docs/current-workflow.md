@@ -94,10 +94,11 @@ card_game_server_sup                 顶层监督进程
 ├── role_mgr                        按角色 ID 保存的内存记录
 ├── session_mgr                     所有连接共享的账号登记
 ├── role_sup                        按 ID 监督角色进程，刚启动时没有子进程
-└── Ranch 网关监督子树
-    ├── 监听与接收连接的进程
-    ├── 客户端 A 的连接处理进程       自己的 State
-    └── 客户端 B 的连接处理进程       自己的 State
+├── Ranch 网关监督子树
+│   ├── 监听与接收连接的进程
+│   ├── 客户端 A 的连接处理进程       自己的 State
+│   └── 客户端 B 的连接处理进程       自己的 State
+└── db_pool                         启用 MySQL 时管理连接和执行 SQL 的临时任务
 
 一条连接处理心跳时的函数调用
 websocket_handle/2
@@ -120,6 +121,7 @@ websocket_handle/2
 | [src/protocol/](../apps/card_game_server/src/protocol/) | 游戏包头、按组分发和 Protobuf 编解码 | `mapping` 通过 `Cmd div 100` 选出 handler 和编解码模块 |
 | [src/mod/network/](../apps/card_game_server/src/mod/network/) | 第 10 组网络协议 | `network_handler` 把 1001 交给 `network:heartbeat/0` 读取服务器时间 |
 | [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，首次自动建角，再由 `session_mgr` 登记连接 |
+| [src/db/](../apps/card_game_server/src/db/) | MySQL 连接与查询 | 顶层直接监督连接池，`db_pool` 分配连接，`db` 提供配置校验、就绪检查和参数化查询 |
 | [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 保存角色记录，`role_sup` 按需为每个 ID 启动一个 `role`，`role_handler` 把 2001 交给 `role:query/1` |
 
 客户端请求和进程通知走两条路径。
@@ -279,6 +281,7 @@ bin/card_game_server foreground
           → role_sup:start_link() 启动角色监督进程
           → 再启动 Ranch 网关子树
               → 监听本机 8080 端口，等待客户端
+          → 可选的 db_pool:start_link(Mysql) 启动连接池，异步建连
 ~~~
 
 ### 谁决定先调用哪个函数
@@ -286,7 +289,7 @@ bin/card_game_server foreground
 看 [应用清单](../apps/card_game_server/src/card_game_server.app.src) 里的两项。这里摘出关键字段，省略其余内容。
 
 ~~~erlang
-{applications, [kernel, stdlib, ssl, ranch, cowboy]},
+{applications, [kernel, stdlib, crypto, ssl, mysql, ranch, cowboy]},
 {mod, {card_game_server_app, []}}
 ~~~
 
@@ -329,6 +332,7 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 
 ~~~erlang
 {ok, #{
+    mysql => disabled,
     transport => ws,
     listen_ip => {127, 0, 0, 1},
     listen_port => 8080,
@@ -341,6 +345,7 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 
 | 配置项 | 对使用者有什么影响 | 代码接受的值 |
 | --- | --- | --- |
+| `mysql` | 默认关闭。启用后检查配置和口令，连接池异步建连 | `disabled` 或[数据库配置 map](mysql.md) |
 | `transport` | 默认 `ws`，选择 `wss` 会在监听前检查服务端证书和私钥 | 原子 `ws` 或 `wss` |
 | `tls_certfile`、`tls_keyfile` | WSS 必填，分别指定 PEM 证书链和私钥 | 文件路径字符串，建议使用绝对路径 |
 | `listen_ip` | 默认只在本机监听。手机里的 `127.0.0.1` 指向手机自己 | IPv4 或 IPv6 地址元组 |
@@ -360,20 +365,24 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 start_link(Config) ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
 
-init(#{session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
+init(#{mysql := Mysql, session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
+    Database = case Mysql of
+        disabled -> [];
+        _ -> [#{id => db_pool, start => {db_pool, start_link, [Mysql]}}]
+    end,
     Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
     Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime, Window]}},
     RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
         type => supervisor, shutdown => infinity},
     Listener = gateway:child_spec(Config),
     Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
-    {ok, {Flags, [Roles, Sessions, RoleSup, Listener]}}.
+    {ok, {Flags, [Roles, Sessions, RoleSup, Listener] ++ Database}}.
 ~~~
 
 1. `?MODULE` 在这里展开为 `card_game_server_sup`。第一个参数让监督进程用这个名字在本节点注册。后面可以通过名字找到它。
 2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init/1` 收到的 map，模式匹配将会话有效期和恢复窗口分别赋给 `Lifetime` 和 `Window`。
-3. 列表中有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。
-4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，则内存记录丢失，后面三个也会重启。
+3. 默认列表有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。配置 MySQL 后，在末尾增加 `db_pool`。普通断库由池重连。池进程单独崩溃时，顶层只重启池，已有角色和网关不受影响。
+4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，则内存记录丢失，后面的所有子进程也会重启。
 5. 顶层监督进程在 10 秒内最多允许 3 次重启。超过限制时监督进程会退出，避免持续重启。
 
 在终端 B 查看顶层监督进程直接管理了谁。
@@ -382,7 +391,7 @@ init(#{session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Co
 "$server" eval 'supervisor:which_children(card_game_server_sup).'
 ~~~
 
-返回四项，下面用变量代替每次启动都会变化的 PID。
+默认配置返回四项，下面用变量代替每次启动都会变化的 PID。
 
 ~~~erlang
 [{{ranch_embedded_sup, gateway}, GatewayPid, supervisor, [ranch_embedded_sup]},
@@ -401,7 +410,7 @@ init(#{session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Co
 Dispatch = cowboy_router:compile([
     {'_', [
         {"/health/live", health_handler, live},
-        {"/health/ready", health_handler, ready},
+        {"/health/ready", health_handler, {ready, maps:get(mysql, Config) =/= disabled}},
         {"/ws", websocket_handler, {maps:get(transport, Config), WebSocketOptions}}
     ]}
 ]).
@@ -444,7 +453,7 @@ allow: GET, HEAD
 
 为什么同一个地址有两种结果？请求都匹配到 `/health/live`，Cowboy 都会调用 [健康检查模块](../apps/card_game_server/src/gateway/health_handler.erl) 的 `init(Req, live)`。函数接下来用 `cowboy_req:method(Req)` 判断方法。GET 返回文本，HEAD 只返回响应头，其他方法返回 405。
 
-`/health/ready` 复用同一个模块，第二个参数换成 `ready`。它依次调用 `session_mgr:ready/0`、`role_mgr:ready/0` 和 `role_sup:ready/0`，每项最多等 200 毫秒。全部正常返回 HTTP 200 和 `ready`，任一缺失或超时返回 HTTP 503 和 `not ready`。例如管理器被挂起，HTTP 仍能接收请求，live 返回 200，ready 返回 503。两个端点都不调用账号验证器。
+`/health/ready` 复用同一个模块，第二个参数换成 `{ready, CheckDb}`。它依次调用 `session_mgr:ready/0`、`role_mgr:ready/0` 和 `role_sup:ready/0`，如果 `CheckDb` 为 `true`，还会调用 `db:ready/0` 实际访问角色表和版本表。每项最多等 200 毫秒。全部正常返回 HTTP 200 和 `ready`，任一缺失或超时返回 HTTP 503 和 `not ready`。例如管理器被挂起，HTTP 仍能接收请求，live 返回 200，ready 返回 503。两个端点都不调用账号验证器。
 
 ## 10. WebSocket 握手
 
@@ -908,4 +917,4 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 [阶段 3 联调记录](session-plan.md#批次-10-阶段联调与验收)列出了接管、掉线、恢复、失效、回收和重启的检查结果。想跟着看进程数量的变化，可以按 [README](../README.md#回归与本机负载测试) 运行负载测试，在 Common Test 的 `session_suite.load.html` 中搜索 `active=`。玩家掉线后，在线数减少，待恢复数增加，角色进程还在。登出后两种会话数和角色进程数都归零，角色记录仍在 `role_mgr` 的内存里。
 
-**下一步是阶段 4 的 MySQL 持久化。** 详见[实施计划](implementation-plan.md#后续批次)。
+**批次 11 已接通 MySQL 基础设施。** 例如，开启数据库配置后，停止本机测试数据库，HTTP 服务仍可接收请求。此时 live 为 200，ready 为 503。恢复数据库后，连接池会重新建连，ready 恢复为 200。登录和查询仍使用内存，批次 12 将接入角色初始化和加载。详见[MySQL 实验](mysql.md)和[实施计划](implementation-plan.md#后续批次)。

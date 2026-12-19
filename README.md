@@ -45,6 +45,7 @@ node scripts/protocol_smoke.mjs ws://127.0.0.1:8080/ws
 ```erlang
 [
     {card_game_server, [
+        {mysql, disabled},
         {transport, ws},
         {listen_ip, {127, 0, 0, 1}},
         {listen_port, 8080},
@@ -84,6 +85,16 @@ NODE_EXTRA_CA_CERTS="$PWD/_local/certs/ca.crt" \
 _build/prod/rel/card_game_server/bin/card_game_server stop
 ~~~
 
+## MySQL 基础设施
+
+默认关闭，原有 WS 和 WSS 启动命令仍然可用。批次 11 新增[连接池](apps/card_game_server/src/db/)、[建表 SQL](apps/card_game_server/priv/sql/001_create_roles.sql) 和[配置示例](config/sys.mysql.config.example)。启用后，应用会连接指定的 MySQL 实例并检查数据库版本。**当前登录和角色查询仍使用内存记录**，持久化读写从批次 12 接入。
+
+本机有 MySQL 8.4 完整二进制目录时，可运行以下独立验收。脚本创建临时实例，在本机随机端口执行建表、参数化查询、超时、断库和恢复检查，结束后清理。默认从 `_local/mysql84` 读取程序，其他位置可设置 `MYSQL_BASEDIR`。详见[配置、启动及故障处理](docs/mysql.md)。
+
+~~~sh
+scripts/test_mysql.sh
+~~~
+
 ## 登录与角色测试
 
 [proto_11.proto](apps/card_game_server/proto/proto_11.proto) 定义了登录 `1101`、登出 `1102`、断线恢复 `1103`、失效通知 `1104` 和顶号通知 `1105`。同一账号由最后成功登录的连接持有。登出保留连接并清除恢复资格。详见[会话流程](docs/current-workflow.md#实验四两个客户端登录同一账号)。
@@ -102,7 +113,7 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 **异常处理**请同步更新 `common.proto`。认证超时或登录登记已取消时返回 `AUTH_UNAVAILABLE = 10`，可在原连接稍后重试。登录、恢复或登出结果不确定时返回 `SESSION_UNAVAILABLE = 11`，随后以 WebSocket 码 `1011` 关闭，客户端需要重连并重新登录。业务返回非法错误码时统一回 `INTERNAL_ERROR = 12`。详见[客户端约定](docs/protocol.md#11-组的客户端约定)。
 
-`/health/live` 检查 HTTP 接入。`/health/ready` 依次检查 `session_mgr`、`role_mgr`、`role_sup`，每项最多等待 200 毫秒，任一缺失或超时返回 HTTP 503。就绪检查不校验账号验证器。
+`/health/live` 检查 HTTP 接入。`/health/ready` 依次检查 `session_mgr`、`role_mgr`、`role_sup`，启用 MySQL 时还会实际查询角色表和版本记录。每项最多等待 200 毫秒，任一缺失、不可用或超时返回 HTTP 503。就绪检查不校验账号验证器。
 
 运行 `rebar3 ct` 会用临时证书、随机端口和合成身份启动本机 WSS 服务。[session_smoke.mjs](scripts/session_smoke.mjs) 验证并发首次登录、角色查询、接管、失效、断网和空闲超时后的恢复。[session_load.mjs](scripts/session_load.mjs) 默认使用 100 条连接，服务端同步检查绑定、角色进程、监控和定时器。Common Test 还覆盖监督树重启、就绪检查与停机回收。
 

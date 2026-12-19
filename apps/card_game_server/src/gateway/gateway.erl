@@ -19,7 +19,7 @@ child_spec(Config = #{
     Dispatch = cowboy_router:compile([
         {'_', [
             {"/health/live", health_handler, live},
-            {"/health/ready", health_handler, ready},
+            {"/health/ready", health_handler, {ready, maps:get(mysql, Config) =/= disabled}},
             {"/ws", websocket_handler, {maps:get(transport, Config), WebSocketOptions}}
         ]}
     ]),

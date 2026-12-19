@@ -412,7 +412,7 @@ node_restart(_Config) ->
     end).
 
 with_node(Test) ->
-    Paths = [filename:dirname(code:which(Mod)) || Mod <- [session_mgr, ranch, cow_http, cowboy]],
+    Paths = [filename:dirname(code:which(Mod)) || Mod <- [session_mgr, ranch, cow_http, cowboy, mysql]],
     {ok, Peer, _} = peer:start_link(#{connection => standard_io, args => ["+S", "2", "-pa" | Paths]}),
     try
         ok = peer:call(Peer, application, load, [card_game_server]),

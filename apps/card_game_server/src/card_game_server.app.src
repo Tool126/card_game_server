@@ -1,7 +1,7 @@
 {application, card_game_server, [
     {description, "An OTP game server"},
     {vsn, "0.1.0"},
-    {registered, [card_game_server_sup, role_mgr, session_mgr, role_sup]},
+    {registered, [card_game_server_sup, db_pool, role_mgr, session_mgr, role_sup]},
     %% 应用的入口模块
     {mod, {card_game_server_app, []}},
     %% 本应用依赖的应用，先于应用启动
@@ -10,11 +10,14 @@
         stdlib,
         crypto,
         ssl,
+        mysql,
         ranch,
         cowboy
     ]},
     %% 默认配置，可通过 sys.config 覆盖
     {env, [
+        %% 批次 11 仅启用数据库基础设施，角色数据仍在内存中。
+        {mysql, disabled},
         {transport, ws},
         %% 只接受本机连接
         {listen_ip, {127, 0, 0, 1}},

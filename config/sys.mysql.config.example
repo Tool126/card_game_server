@@ -1,0 +1,12 @@
+%% 将 CARD_GAME_DB_PASSWORD 注入启动进程的环境。不要把密码写入此文件。
+[
+  {card_game_server, [
+    {mysql, #{
+        host => "127.0.0.1",
+        port => 3306,
+        user => "card_game",
+        database => "card_game",
+        pool_size => 4
+    }}
+  ]}
+].

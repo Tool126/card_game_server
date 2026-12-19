@@ -5,10 +5,13 @@ cd "$(dirname "$0")/.."
 release=_build/prod/rel/card_game_server/lib
 server=_build/prod/rel/card_game_server/bin/card_game_server
 test -x "$server" || { echo "Run rebar3 as prod release first" >&2; exit 1; }
-if find "$release/card_game_server-"*/ebin \( -name '*_tests.beam' -o -name '*_SUITE.beam' -o -name 'session_soak.beam' \) -print -quit | grep -q .; then
+if find "$release/card_game_server-"*/ebin \( -name '*_tests.beam' -o -name '*_SUITE.beam' \
+    -o -name 'session_soak.beam' -o -name 'db_integration.beam' \) -print -quit | grep -q .; then
     echo "Test code found in production release" >&2
     exit 1
 fi
+test -f "$release/card_game_server-"*/priv/sql/001_create_roles.sql
+test -f "$release/mysql-"*/ebin/mysql.beam
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 export TEST_CERT_DIR="$work/certs"

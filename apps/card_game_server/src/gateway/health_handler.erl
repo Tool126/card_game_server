@@ -19,8 +19,9 @@ init(Req, Check) ->
 
 health(live) ->
     {200, <<"live\n">>};
-health(ready) ->
-    case session_mgr:ready() andalso role_mgr:ready() andalso role_sup:ready() of
+health({ready, CheckDb}) ->
+    case session_mgr:ready() andalso role_mgr:ready() andalso role_sup:ready()
+            andalso (not CheckDb orelse db:ready()) of
         true -> {200, <<"ready\n">>};
         false -> {503, <<"not ready\n">>}
     end.
