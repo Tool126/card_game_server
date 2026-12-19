@@ -2,7 +2,7 @@
 -module(role_sup).
 -behaviour(supervisor).
 
--export([start_link/0, start_role/1, ready/0]).
+-export([start_link/0, start_role/1, start_for_login/1, ready/0]).
 -export([init/1]).
 
 -define(START_TIMEOUT, 1000).
@@ -16,17 +16,29 @@ init([]) ->
 -spec start_role(role_mgr:role_id()) ->
     {ok, pid()} | {error, {already_started, pid()} | not_found | 'ROLE_UNAVAILABLE' | bad_request}.
 start_role(RoleId) ->
+    start_role(RoleId, local).
+
+%% 登录路径必须等角色确认绑定后再解除启动定时器。连接中途退出也能回收新进程。
+-spec start_for_login(role_mgr:role_id()) -> {ok, pid()} | {error, 'ROLE_UNAVAILABLE'}.
+start_for_login(RoleId) ->
+    case start_role(RoleId, login) of
+        {ok, Pid} -> {ok, Pid};
+        {error, {already_started, Pid}} -> {ok, Pid};
+        {error, _} -> {error, 'ROLE_UNAVAILABLE'}
+    end.
+
+start_role(RoleId, Mode) ->
     %% 先确定监督进程，避免把重启前读到的数据交给新的监督树。
     case whereis(?MODULE) of
         undefined -> {error, 'ROLE_UNAVAILABLE'};
         Sup ->
             maybe
                 {ok, Data} ?= role_mgr:load(RoleId),
-                start_child(Sup, Data)
+                start_child(Sup, Data, Mode)
             end
     end.
 
-start_child(Sup, #{role_id := RoleId} = Data) ->
+start_child(Sup, #{role_id := RoleId} = Data, Mode) ->
     Ref = make_ref(),
     Deadline = erlang:monotonic_time(millisecond) + ?START_TIMEOUT,
     Start = {role, start_link, [Data, {self(), Ref, Deadline}]},
@@ -36,7 +48,10 @@ start_child(Sup, #{role_id := RoleId} = Data) ->
             %% 调用方可能在等待结果时被挂起，不能确认已经超时的启动。
             case erlang:monotonic_time(millisecond) < Deadline andalso is_process_alive(Pid) of
                 true ->
-                    Pid ! {started, Ref},
+                    case Mode of
+                        local -> Pid ! {started, Ref};
+                        login -> ok
+                    end,
                     {ok, Pid};
                 false -> {error, 'ROLE_UNAVAILABLE'}
             end;

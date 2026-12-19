@@ -46,6 +46,12 @@ websocket_info({session_replaced, Ref}, State) ->
         false ->
             {[], State}
     end;
+%% 角色进程退出后，旧通知不得关闭同一连接上后来建立的会话。
+websocket_info({role_down, Ref}, State) ->
+    case session:matches_binding(Ref, State) of
+        true -> {[{close, 1011, <<"Role unavailable">>}], State};
+        false -> {[], State}
+    end;
 websocket_info(_Message, State) ->
     {[], State}.
 

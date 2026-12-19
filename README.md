@@ -82,16 +82,18 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 [proto_11.proto](apps/card_game_server/proto/proto_11.proto) 定义了登录 `1101`、登出 `1102` 和顶号通知 `1105`。同一账号由最后成功登录的连接持有。登出保留连接，断线立即清理，暂不支持恢复。详见[会话流程](docs/current-workflow.md#实验四两个客户端登录同一账号)。
 
-**新老玩家都只发一次 `1101`**。客户端通过 WSS 提交 1～512 字节的 ticket。服务端验证凭据取得 `RoleId`，首次登录自动创建角色，已有角色保留原进度。角色数据就绪后才会绑定连接并返回 `role_id`。如果角色服务不可用，返回 `ROLE_UNAVAILABLE = 15`，可在原连接重试。
+**新老玩家都只发一次 `1101`**。客户端通过 WSS 提交 1～512 字节的 ticket。服务端验证凭据取得 `RoleId`，首次登录自动创建角色，已有角色保留原进度。角色数据就绪后启动或复用唯一的角色进程，绑定成功才返回 `role_id`。如果角色服务不可用，返回 `ROLE_UNAVAILABLE = 15`，可在原连接重试。
 
-角色记录由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 保存在内存中。管理器或服务重启后，下一次登录会初始化新记录。当前登录尚未启动 [role](apps/card_game_server/src/mod/role/role.erl) 进程，进程与会话绑定见[批次 6](docs/session-plan.md#批次-6-登录接入角色)。
+角色记录由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 保存在内存中。管理器或服务重启后，下一次登录会初始化新记录。同号接管复用 [role](apps/card_game_server/src/mod/role/role.erl) 进程并更换绑定引用。登出或断线释放进程，记录保留。角色进程异常退出时，对应的 WebSocket 以 `1011` 关闭，需重新登录。
 
-**客户端升级**请从同一版本的 `common.proto`、`proto_10.proto` 和 `proto_11.proto` 重新生成类型，移除独立注册请求。旧命令 `1106` 现在返回 `UNKNOWN_COMMAND`。握手仍用 `card-game.v2`，登录成功只返回字段 2 的 `role_id`，登出成功正文为空。失败按 `1002` 解析错误码。
+**查询自己的角色**。登录后发送 [proto_20.proto](apps/card_game_server/proto/proto_20.proto) 定义的 `2001` 空请求。服务端按连接身份返回角色 ID、名字、等级、经验和创建时间。未登录、登出或绑定已被替换时返回 `INVALID_STATE`，查询超时返回 `ROLE_UNAVAILABLE`。详见[客户端字节样例](docs/protocol.md#20-组的角色查询)。
+
+**客户端升级**请从同一版本的 `common.proto`、`proto_10.proto`、`proto_11.proto` 和 `proto_20.proto` 重新生成类型，移除独立注册请求。旧命令 `1106` 现在返回 `UNKNOWN_COMMAND`。握手仍用 `card-game.v2`，登录成功只返回字段 2 的 `role_id`，登出成功正文为空。失败按 `1002` 解析错误码。
 
 **异常处理**请同步更新 `common.proto`。认证超时或登录登记已取消时返回 `AUTH_UNAVAILABLE = 10`，可在原连接稍后重试。登录或登出结果不确定时返回 `SESSION_UNAVAILABLE = 11`，随后以 WebSocket 码 `1011` 关闭，客户端需要重连并重新登录。业务返回非法错误码时统一回 `INTERNAL_ERROR = 12`。详见[客户端约定](docs/protocol.md#11-组的客户端约定)。
 
 `/health/live` 检查 HTTP 接入。`/health/ready` 依次检查 `session_mgr`、`role_mgr`、`role_sup`，每项最多等待 200 毫秒，任一缺失或超时返回 HTTP 503。就绪检查不校验账号验证器。
 
-运行 `rebar3 ct` 即可用合成账号验证并发首次登录、再次登录和顶号。测试自行启动临时 WSS 服务，注入测试验证器，调用 [session_smoke.mjs](scripts/session_smoke.mjs)，结束后停止服务并清理证书。正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
+运行 `rebar3 ct` 即可用合成账号验证并发首次登录、角色查询、顶号、异常断线与角色回收。测试自行启动临时 WSS 服务，注入测试验证器，调用 [session_smoke.mjs](scripts/session_smoke.mjs)，结束后停止服务并清理证书。正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
 
 完整回归可运行 `rebar3 do clean, compile, eunit`、`rebar3 ct`、`rebar3 as prod release`、`scripts/test_transport.sh`。集成测试会自行生成临时 CA，在随机端口依次启动 WS 和 WSS，结束后清理临时文件。

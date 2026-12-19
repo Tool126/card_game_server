@@ -17,24 +17,33 @@ login(Ticket, #{phase := connected, transport := wss} = State) ->
         {ok, RoleId} ?= verify(Ticket),
         %% 角色数据就绪后再绑定，初始化失败不能顶掉已有连接。
         ok ?= role_mgr:ensure_role(RoleId),
-        {ok, Ref} ?= bind(RoleId),
-        NewState = State#{phase => authenticated, role_id => RoleId, binding_ref => Ref},
+        {ok, Pid, Ref} ?= bind(RoleId, true),
+        NewState = State#{phase => authenticated, role_id => RoleId, role_pid => Pid, binding_ref => Ref},
         {ok, RoleId, NewState}
     end;
 login(_Ticket, _State) ->
     {error, 'INVALID_STATE'}.
 
-bind(RoleId) ->
-    case session_mgr:bind(RoleId) of
-        Ref when is_reference(Ref) -> {ok, Ref};
-        {error, _} = Error -> Error
+%% 登出后立刻登录时，监督进程可能刚好还在移除旧 PID。只在确认它已退出且未提交时重试一次。
+bind(RoleId, Retry) ->
+    maybe
+        {ok, Pid} ?= role_sup:start_for_login(RoleId),
+        case session_mgr:bind(RoleId, Pid) of
+            {ok, Ref} -> {ok, Pid, Ref};
+            {error, 'ROLE_UNAVAILABLE'} = Error when Retry ->
+                case is_process_alive(Pid) of
+                    true -> Error;
+                    false -> bind(RoleId, false)
+                end;
+            {error, _} = Error -> Error
+        end
     end.
 
 -spec logout(map()) -> {ok, map()} | {error, 'INVALID_STATE' | 'SESSION_UNAVAILABLE'}.
 logout(#{phase := authenticated, binding_ref := Ref} = State) ->
     case session_mgr:logout(Ref) of
         ok ->
-            NewState = maps:without([role_id, binding_ref], State),
+            NewState = maps:without([role_id, role_pid, binding_ref], State),
             {ok, NewState#{phase := connected}};
         stale ->
             {error, 'INVALID_STATE'};

@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package card_game;
+
+// 2001 读取当前连接已绑定的角色，身份由服务端确定
+message Proto_2001 {
+  message Request {}
+
+  message Response {
+    uint64 role_id = 1;
+    string name = 2;
+    uint32 level = 3;
+    uint64 exp = 4;
+    int64 created_at = 5; // Unix 秒
+  }
+}

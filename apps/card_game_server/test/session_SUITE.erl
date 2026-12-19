@@ -1,9 +1,9 @@
 %% 在独立的本机 WSS 监听器上运行真实客户端。验证器只随测试编译。
 -module(session_SUITE).
 
--export([all/0, clients/1, readiness/1, repeated_restart/1, role_restart/1]).
+-export([all/0, clients/1, readiness/1, repeated_restart/1, role_restart/1, role_binding/1]).
 
-all() -> [clients, readiness, repeated_restart, role_restart].
+all() -> [clients, readiness, repeated_restart, role_restart, role_binding].
 
 clients(Config) ->
     %% Common Test 运行时工作目录是日志目录，按测试源码位置寻找项目脚本。
@@ -42,8 +42,7 @@ run_clients(Scripts, CertDir, Options) ->
             {ok, #{role_id := 102, name := <<"Player102">>}} = role_mgr:load(102),
             {ok, #{role_id := 103, name := <<"Player103">>}} = role_mgr:load(103),
             3 = map_size(sys:get_state(role_mgr)),
-            [] = supervisor:which_children(role_sup),
-            ok
+            await_no_roles(erlang:monotonic_time(millisecond) + 2000)
         after
             lists:foreach(fun application:stop/1, lists:reverse(Started))
         end
@@ -159,4 +158,56 @@ status(Path) ->
         Code
     after
         gen_tcp:close(Socket)
+    end.
+
+%% 在应用监督树下直接检查 PID 和监控。真实 WSS 报文由 clients/1 另外验证。
+role_binding(_Config) ->
+    with_gateway(fun() ->
+        Verify = fun(<<Id>>) -> {ok, Id} end,
+        ok = application:set_env(card_game_server, ticket_verifier, Verify),
+        State = session:connected(#{transport => wss}),
+        {ok, 101, #{role_pid := Pid, binding_ref := OldRef} = Old} = session:login(<<101>>, State),
+        {ok, 102, #{role_pid := Other, binding_ref := OtherRef} = Independent} = session:login(<<102>>, State),
+        Parent = self(),
+        {Conn, ConnMon} = spawn_monitor(fun() ->
+            {ok, 101, #{role_pid := Current} = Auth} = session:login(<<101>>, State),
+            Parent ! {bound, self(), Current},
+            receive query -> Parent ! {reply, self(), role:query(Auth)} end,
+            receive stop -> ok end
+        end),
+        try
+            receive {bound, Conn, Pid} -> ok after 2000 -> ct:fail(takeover) end,
+            receive {session_replaced, OldRef} -> ok after 1000 -> ct:fail(no_push) end,
+            ok = session:disconnect(Old),
+            #{bindings := Bindings, monitors := Monitors} = sys:get_state(session_mgr),
+            2 = map_size(Bindings),
+            4 = map_size(Monitors),
+            2 = length(supervisor:which_children(role_sup)),
+            Conn ! query,
+            receive {reply, Conn, {ok, #{role_id := 101}}} -> ok after 1500 -> ct:fail(query) end,
+            RoleMon = monitor(process, Pid),
+            exit(Conn, kill),
+            receive {'DOWN', ConnMon, process, Conn, killed} -> ok after 1000 -> ct:fail(conn_alive) end,
+            receive {'DOWN', RoleMon, process, Pid, normal} -> ok after 1500 -> ct:fail(role_alive) end,
+            {ok, #{role_id := 101}} = role_mgr:load(101),
+            {ok, #{role_id := 102}} = role:query(Independent),
+            exit(Other, kill),
+            receive {role_down, OtherRef} -> ok after 1000 -> ct:fail(no_role_down) end,
+            #{bindings := Empty, monitors := NoMonitors} = sys:get_state(session_mgr),
+            0 = map_size(Empty),
+            0 = map_size(NoMonitors),
+            await_no_roles(erlang:monotonic_time(millisecond) + 2000)
+        after
+            exit(Conn, kill)
+        end
+    end).
+
+await_no_roles(Deadline) ->
+    case supervisor:which_children(role_sup) of
+        [] -> ok;
+        Children ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> erlang:yield(), await_no_roles(Deadline);
+                false -> ct:fail({roles_alive, Children})
+            end
     end.

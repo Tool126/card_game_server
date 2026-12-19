@@ -1,6 +1,6 @@
 # 阶段 3 执行计划 · 从连接到玩家会话
 
-**批次 1～5 已实现，下一步是[批次 6 登录接入角色](#批次-6-登录接入角色)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
+**批次 1～7 已实现，下一步是[批次 8 会话失效与通知](#批次-8-会话失效与通知)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
 
 ### 已完成的可靠性修复
 
@@ -11,10 +11,12 @@
 | 错误回包 | 对照生成的 ErrorCode 枚举校验业务错误，排除默认值和未知值。客户端行为及固定字节见[协议文档](protocol.md#11-组的客户端约定)。 | `protocol_tests` |
 | 首次登录 | 通过身份验证后串行检查角色，仅在缺失时初始化。排队超时或调用方已退出时放弃写入。 | `role_mgr_tests`、`session_tests`、`session_smoke.mjs` |
 | 角色 | 未确认启动的进程限时回收，停止前核对目标和截止时间。就绪检查覆盖三个服务。 | `role_tests`、`session_SUITE` |
+| 角色绑定 | 登录复用或启动角色，按连接 PID 和绑定引用确认所有权，独立监控连接和角色。 | `session_tests`、`session_mgr_tests`、`session_SUITE` |
+| 查询自己的角色 | 2001 通过已绑定的角色进程读取，覆盖超时、顶号和不同玩家的并发查询。 | `protocol_tests`、`session_smoke.mjs` |
 
 ## 1. 当前进度和目标
 
-以角色 101 为例，目前登录成功后，`role_mgr` 里已有一份角色记录，`session_mgr` 知道哪条连接属于 101。`role_sup:start_role(101)` 还需要在服内单独调用。批次 6 完成后，登录成功还意味着角色进程已经运行，并且只接受当前连接的操作。
+以角色 101 为例，目前登录成功后，`role_mgr` 里已有一份角色记录，`session_mgr` 知道哪条连接属于 101。角色进程已经运行，登录的连接可以直接发 `2001` 查看自己的角色资料。
 
 | 顺序 | 客户端能做什么 | 本批依赖 |
 | --- | --- | --- |
@@ -31,7 +33,7 @@
 | 相关源码 | 基线能力 | 本阶段改动 |
 | --- | --- | --- |
 | [gateway](../apps/card_game_server/src/gateway/gateway.erl) 和 [websocket_handler](../apps/card_game_server/src/gateway/websocket_handler.erl) | 单监听器选 WS 或 WSS，握手选择 `card-game.v2`，初始状态为空 map，普通进程消息被忽略 | 在 WebSocket 接管后初始化连接状态，在 `websocket_info/2` 处理带会话标识的通知，断开时清理 |
-| [mapping](../apps/card_game_server/src/protocol/mapping.erl) 和 [protocol_codec](../apps/card_game_server/src/protocol/protocol_codec.erl) | 按组找到 handler 和 gpb 模块，按类型名识别 Request、Response | 已登记 11 组并接入 Push 编码。角色查询按需登记 20 组，12 组保留 |
+| [mapping](../apps/card_game_server/src/protocol/mapping.erl) 和 [protocol_codec](../apps/card_game_server/src/protocol/protocol_codec.erl) | 按组找到 handler 和 gpb 模块，按类型名识别 Request、Response | 已登记 11 组并接入 Push 编码。角色查询已登记 20 组，12 组保留 |
 | [protocol](../apps/card_game_server/src/protocol/protocol.erl) 和 [network_handler](../apps/card_game_server/src/mod/network/network_handler.erl) | 包头、请求 ID、错误回包、心跳都已可用 | 保留 `handle_binary/2` 和 `handle/3` 接口，在调用有副作用的业务之前校验状态和所有权 |
 | [card_game_server_sup](../apps/card_game_server/src/core/card_game_server_sup.erl) 和 [health_handler](../apps/card_game_server/src/gateway/health_handler.erl) | 顶层只有网关，两个健康检查均为静态响应 | 加入会话管理和玩家监督，ready 反映必要进程可用性，live 只检查服务存活 |
 
@@ -57,7 +59,7 @@ card_game_server_sup
 ├── role_mgr                      已初始化的角色记录
 ├── session_mgr                   角色 ID 与当前连接的绑定
 ├── role_sup                      按角色 ID 管理动态子进程
-│   ├── role(101)                 由服内接口按需启动
+│   ├── role(101)                 登录时启动或复用
 │   └── role(102)
 └── gateway                       Ranch / Cowboy 管理连接
     ├── WebSocket 连接 A           只保存自己的状态与当前绑定
@@ -65,16 +67,16 @@ card_game_server_sup
 ~~~
 
 - `session` 负责校验连接状态和登录凭据。验证器在独立临时进程运行。`role_mgr` 仅接收验证后的 `RoleId`，保存角色记录，不接收 ticket。
-- 连接进程保存 `phase`，绑定成功后加入 `role_id`、`binding_ref`。当前 `session_mgr` 监控连接，尚未登记角色 PID。
+- 连接进程保存 `phase`，绑定成功后加入 `role_id`、`role_pid` 和 `binding_ref`。`session_mgr` 分别监控连接和角色进程。
 - `role_sup:start_role(RoleId)` 从 `role_mgr` 读取记录，再用 `RoleId` 作为动态子进程唯一键。单个 `role` 使用 `temporary` 策略，退出后由监督进程移除。重启同一角色须再次调用启动接口。
 - 顶层使用 `rest_for_one`。会话管理器重启时，角色进程与网关一起重启，原有内存记录保留。若 `role_mgr` 重启，记录清空，其余子树一并重启。停机先关接入，再依次结束角色进程、会话管理和角色数据管理。
 
 ### 当前连接状态
 
 ~~~text
-新连接 connected ──1101 登录──▶ authenticated，首次建角并绑定连接
-   authenticated ──1102 登出──▶ connected，释放绑定
-意外断开 ──▶ 原连接进程结束，session_mgr 立即清理绑定
+新连接 connected ──1101 登录──▶ authenticated，首次建角并绑定角色进程
+   authenticated ──1102 登出──▶ connected，释放绑定与角色进程
+意外断开 ──▶ 原连接进程结束，session_mgr 立即清理绑定与角色进程
 ~~~
 
 批次 6～8 仍然在断线时立即清理。批次 9 才引入待恢复状态 `detached`，它属于服务端保留的会话。原连接进程此时已经退出。心跳沿用 Unix 秒回包，内部超时比较使用单调时钟。
@@ -89,7 +91,7 @@ card_game_server_sup
 | 1101 | 登录，仅 connected | ticket → role_id，确认角色记录并建立会话 | 批次 2、4 |
 | 1102 | 登出，authenticated | 空 → 成功，连接退回 connected | 批次 2 |
 | 1105 | 重复登录通知，仅服务端 | Push，原因 REPLACED，旧连接随后关闭 | 批次 3 |
-| 2001 | 查询自己，仅有效的 authenticated 连接 | 空 → role_id、name、level、exp、created_at | 计划批次 7 |
+| 2001 | 查询自己，仅有效的 authenticated 连接 | 空 → role_id、name、level、exp、created_at | 已实现，批次 7 |
 | 1104 | 会话失效，仅服务端 | Push，失效原因 | 计划批次 8 |
 | 1103 | 恢复，仅新建的 connected WSS 连接 | 恢复凭据 → role_id、新恢复凭据 | 计划批次 9 |
 
@@ -100,7 +102,7 @@ card_game_server_sup
 
 ## 4. 分批实施与验收
 
-批次 1～5 记录已完成的工作。批次 6～10 按顺序实施，每批同步测试、协议样例和相关文档。批次 10 通过后进入阶段 4。
+批次 1～7 记录已完成的工作。批次 8～10 按顺序实施，每批同步测试、协议样例和相关文档。批次 10 通过后进入阶段 4。
 
 ### 批次 1 连接状态与校验入口
 
@@ -111,7 +113,7 @@ card_game_server_sup
 ### 批次 2 登录、登出和基本清理
 
 1. 新增 `session_handler:handle/3` 路由、`session.erl` 业务模块、会话管理器及独立的合成凭据验证入口。先校验请求大小、必填项、传输方式和凭据，成功后才登记。登录失败不能挤掉已有连接。
-2. 管理器在 `bindings` 中登记 `RoleId => {ConnPid, BindingRef}`，在 `monitors` 中登记 `BindingRef => RoleId`，连接异常退出通过 `DOWN` 清理。正常登出主动解绑。`terminate/3` 只做尽力清理，处理重复释放。恢复功能接入前，断线立即回收。
+2. 管理器在 `bindings` 中按 `RoleId` 保存绑定，在 `monitors` 中按监控引用反查 `RoleId`，连接异常退出通过 `DOWN` 清理。正常登出主动解绑。`terminate/3` 只做尽力清理，处理重复释放。恢复功能接入前，断线立即回收。
 3. 注册 11 组后调整 [protocol_tests.erl](../apps/card_game_server/test/protocol_tests.erl) 的边界断言。1100 从未知模块变成 11 组的未知命令，仍用 65535 检查未注册组。新增 WSS 登录成功、凭据非法、重复发登录、主动登出、强制结束连接和 WS 拒绝认证用例。
 
 ### 批次 3 两台设备争用同一账号
@@ -124,14 +126,14 @@ card_game_server_sup
 
 1. `session_handler:handle/3` 将 1101 转给 `session:login/2`。检查连接阶段和 WSS，校验 ticket 后取得 `RoleId`。客户端无需提供角色 ID 或发送单独的注册命令。
 2. [role_mgr:ensure_role/1](../apps/card_game_server/src/mod/role/role_mgr.erl) 在同一次回调中检查记录。已有角色保留全部数据，新角色名称默认为 `Player` 加角色 ID，等级 1、经验 0，创建时间为 Unix 秒数。排队期间调用进程退出或请求过期时放弃创建。
-3. 数据就绪后调用 `session_mgr:bind/1`，角色服务失败时返回 15，旧连接保持有效。若数据写入后会话登记失败，下次登录仍复用这份记录。
+3. 数据就绪后进入角色启动与绑定流程，角色服务失败时返回 15，旧连接保持有效。若数据写入后会话登记失败，下次登录仍复用这份记录。
 4. 验收两条 WSS 连接并发首次登录同一角色。只创建一份记录，最后成功登录的连接持有会话。无效凭据不会创建角色，老玩家再次登录时保留原有等级、经验和创建时间。
 
 ### 批次 5 角色进程与监督
 
 1. [role_sup](../apps/card_game_server/src/mod/role/role_sup.erl) 负责创建和查重。服内直接启动不存在的角色返回 `{error, not_found}`。并发启动同一个角色时仅一个调用拿到 `{ok, Pid}`，其余收到 `{error, {already_started, Pid}}`。未获启动确认的进程自行回收。
 2. [role](../apps/card_game_server/src/mod/role/role.erl) 实现 gen_server，提供 `get_info/1` 和 `stop/1`。按 PID 停止，过期的 PID 不影响新角色。单个角色崩溃时，其他角色和内存记录保留。
-3. 验收并发启动、无效消息、排队超时、启动者退出、角色崩溃隔离、依赖重启与就绪探测。当前仅提供服内调用，WSS 登录时仅确保角色记录存在，尚未启动角色进程。
+3. 验收并发启动、无效消息、排队超时、启动者退出、角色崩溃隔离、依赖重启与就绪探测。此处的服内接口由批次 6 扩展为登录时自动启动和绑定。
 
 ### 批次 6 登录接入角色
 
@@ -140,14 +142,14 @@ card_game_server_sup
 ~~~text
 1101(ticket) → session:login/2 → 验证取得 RoleId
     → role_mgr:ensure_role(RoleId)    缺失才初始化记录
-    → role_sup:start_role(RoleId)     启动或找到同一角色的进程
+    → role_sup:start_for_login(RoleId) 启动或找到同一角色的进程
     → session_mgr 与 role 确认归属    RoleId、ConnPid、BindingRef、RolePid
     → 连接进入 authenticated          回复 1101(role_id)
 ~~~
 
-1. **准备角色**。[session](../apps/card_game_server/src/mod/session/session.erl) 组织登录流程。沿用 `role_sup` 按角色 ID 查重的能力，区分本次新启动的 PID 与 `already_started` 返回的 PID。两种情况都要确认角色仍能响应且属于该 ID。确认启动只表示拿到 PID，仍须处理连接在绑定前退出的情况。
+1. **准备角色**。[session](../apps/card_game_server/src/mod/session/session.erl) 组织登录流程。沿用 `role_sup` 按角色 ID 查重的能力，区分本次新启动的 PID 与 `already_started` 返回的 PID。两种情况都要确认角色仍能响应且属于该 ID。登录路径保留新进程的启动定时器，确认绑定后才取消。未绑定的新进程到期自行退出。已有角色在失败时保持原状。
 2. **确认归属**。[session_mgr](../apps/card_game_server/src/mod/session/session_mgr.erl) 按 `RoleId` 串行决定谁持有会话，分别监控连接与角色。每次成功绑定使用新的 `BindingRef`。角色进程处理客户端操作时核对调用方 PID 和引用。连接保存当前 `role_pid` 和引用，登出时一起清除。加载角色和等待启动放在管理器回调之外，避免一个角色拖住其他登录。
-3. **接管与失败**。沿用登记的提交与取消机制。提交前确认连接、角色和请求期限，取消成功则旧绑定继续有效。提交后，角色确认新绑定、旧连接失权，才能给新连接回成功。旧连接由现有 `1105` 通知关闭。若提交后无法确认结果，撤销不确定的绑定，沿用 `SESSION_UNAVAILABLE` 和关闭码 `1011`，要求重新登录。
+3. **接管与失败**。沿用登记的提交与取消机制。提交前确认连接、角色和请求期限，取消成功则旧绑定继续有效。`session_mgr:bind/2` 在连接进程内调用 `role:attach/4`。角色进程串行处理绑定与查询，通过 `session_mgr:claim/4` 提交登记。角色确认新绑定、旧连接失权后才给新连接回成功。旧连接由现有 `1105` 通知关闭。若提交后无法确认结果，撤销不确定的绑定，沿用 `SESSION_UNAVAILABLE` 和关闭码 `1011`，要求重新登录。
 4. **清理**。登出、断线和角色退出按下表处理。清理前同时核对本次绑定和目标进程，尤其要防止旧清理请求停掉已被新连接复用的同一 PID。失败时只回收本次启动且仍无人持有的进程，保留已初始化的记录。所有跨进程等待设上限，禁止两端相互同步等待。
 
 | 事件 | 会话和角色进程 | 客户端结果 |
@@ -162,7 +164,7 @@ card_game_server_sup
 
 ### 批次 7 查询自己的角色
 
-1. 新增 `proto_20.proto` 的 `Proto_2001.Request` 和 `Response`，通过现有编译流程生成代码，在 `mapping` 登记 20 组。空请求不接受客户端指定查询目标。响应字段建议依次为 `role_id`、`name`、`level`、`exp`、`created_at`，字段号 1～5。同步协议编号表和固定字节样例。
+1. 新增 `proto_20.proto` 的 `Proto_2001.Request` 和 `Response`，通过现有编译流程生成代码，在 `mapping` 登记 20 组。空请求不接受客户端指定查询目标。响应字段依次为 `role_id`、`name`、`level`、`exp`、`created_at`，字段号 1～5。同步协议编号表和固定字节样例。
 2. `mod/role/role_handler.erl` 只定义 `handle/3`，用 `case` 组装成功响应或透传错误。由角色业务入口检查登录状态，再向当前 `role_pid` 发起有超时的查询。角色进程执行时核对调用方和绑定引用，避免旧连接在接管后继续读取。服内 `get_info/1` 不承担客户端鉴权。
 3. 未登录、已登出或绑定过期返回 `1002 / INVALID_STATE`。角色调用超时返回 `1002 / ROLE_UNAVAILABLE`。查询不创建记录、不启动进程、不重新绑定。
 
@@ -216,6 +218,6 @@ rebar3 as prod release
 scripts/test_transport.sh
 ~~~
 
-专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12、20 组未注册，1201 和 2001 返回 `UNKNOWN_MODULE`。1103、1104 仍预留，1106 已移除，均返回 `UNKNOWN_COMMAND`。
+专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103、1104 仍预留，1106 已移除，均返回 `UNKNOWN_COMMAND`。
 
 每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。尚未引入数据库迁移。若进入阶段 4，先用同一套契约测试验证 MySQL 版本，再单独验收并发建角、事务失败、重启读取和写入结果不确定时的重试。

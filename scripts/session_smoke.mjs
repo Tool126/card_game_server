@@ -32,23 +32,57 @@ const logout = "0a0000004e042a00000000000000";
 const loggedOut = "0a0000004e042a00000000000000";
 const replaced = "0c000000510400000000000000000801";
 
-async function request(socket, hex, expected) {
+const query = "0a000000d1072a00000000000000";
+const noSession = "0f000000ea032a0000000000000008d10f1007";
+
+async function exchange(socket, hex) {
     const reply = once(socket, "message");
     socket.send(Buffer.from(hex, "hex"));
     const [event] = await reply;
-    assert.equal(Buffer.from(event.data).toString("hex"), expected);
+    return Buffer.from(event.data);
 }
+
+async function request(socket, hex, expected) {
+    assert.equal((await exchange(socket, hex)).toString("hex"), expected);
+}
+
+// Test IDs 101..103 fit in one byte. exp = 0 is omitted by proto3.
+async function roleInfo(socket, id, hex = query) {
+    const packet = await exchange(socket, hex);
+    assert.equal(packet.readUInt32LE(), packet.length - 4);
+    assert.equal(packet.readUInt16LE(4), 2001);
+    assert.equal(packet.readBigUInt64LE(6), 42n);
+    const prefix = Buffer.from([8, id, 18, 9, ...Buffer.from(`Player${id}`), 24, 1, 40]);
+    assert.deepEqual(packet.subarray(14, 14 + prefix.length), prefix);
+    const timestamp = packet.subarray(14 + prefix.length);
+    assert.ok(timestamp.length > 0 && timestamp.length <= 10);
+    let seconds = 0;
+    for (const [i, byte] of timestamp.entries()) {
+        assert.equal(byte >= 128, i < timestamp.length - 1);
+        seconds += (byte & 127) * 128 ** i;
+    }
+    assert.ok(seconds >= startedAt && seconds <= Math.floor(Date.now() / 1000));
+    return packet;
+}
+
+const startedAt = Math.floor(Date.now() / 1000);
 
 try {
     const [a, b] = await Promise.all([connect(), connect()]);
+    await request(a, query, noSession);
     await Promise.all([request(a, loginA, successA), request(b, loginB, successB)]);
+    const [initial] = await Promise.all([roleInfo(a, 101), roleInfo(b, 102)]);
+    // Unknown field 1 contains 102. The server must still read role 101.
+    assert.deepEqual(await roleInfo(a, 101, "0c000000d1072a000000000000000866"), initial);
     await request(a, loginB, "0f000000ea032a0000000000000008cd081007");
     await request(b, logout, loggedOut);
+    await request(b, query, noSession);
     await request(b, invalid, "0f000000ea032a0000000000000008cd081008");
     // A slow verification must leave A logged in and B able to retry.
     await request(b, slowLogin, "0f000000ea032a0000000000000008cd08100a");
     await request(a, logout, loggedOut);
     await request(a, loginA, successA);
+    assert.deepEqual(await roleInfo(a, 101), initial);
 
     // Either socket can be serviced first. Listen before sending B's request.
     const push = once(a, "message");
@@ -56,6 +90,7 @@ try {
     await request(b, loginA, successA);
     assert.equal(Buffer.from((await push)[0].data).toString("hex"), replaced);
     assert.equal((await closed)[0].code, 4001);
+    assert.deepEqual(await roleInfo(b, 101), initial);
     await request(b, logout, loggedOut);
     await request(b, logout, "0f000000ea032a0000000000000008ce081007");
     // First login for role 103 from two connections. Both succeed, only one keeps the session.
@@ -72,8 +107,10 @@ try {
     assert.deepEqual(messages.get(event.target), [successC, replaced]);
     const winner = event.target === b ? c : b;
     assert.deepEqual(messages.get(winner), [successC]);
+    await roleInfo(winner, 103);
     await request(winner, logout, loggedOut);
-    console.log("WSS first login, repeat login, account isolation, takeover, old socket close and logout passed");
+    await request(winner, query, noSession);
+    console.log("WSS first login, repeat login, role query, role isolation, takeover, old socket close and logout passed");
 } finally {
     for (const socket of sockets) socket.close();
     clearTimeout(deadline);

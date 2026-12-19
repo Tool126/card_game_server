@@ -111,3 +111,18 @@ error_responses_test_() ->
 packet(Cmd, RequestId, Body) ->
     Len = 10 + byte_size(Body),
     <<Len:32/little, Cmd:16/little, RequestId:64/little, Body/binary>>.
+
+role_group_test() ->
+    ?assertEqual({ok, role_handler, proto_20_pb}, mapping:lookup(2001)),
+    ?assertEqual({error, 'UNKNOWN_MODULE'}, mapping:lookup(2100)),
+    ?assertEqual({error, 'UNKNOWN_COMMAND'}, role_handler:handle(2099, #{}, #{})),
+    ?assertEqual({ok, #{}}, protocol_codec:decode_request(proto_20_pb, 2001, <<>>)),
+    ?assertEqual({error, 'MALFORMED_MESSAGE'}, protocol_codec:decode_request(proto_20_pb, 2001, <<8>>)),
+    ?assertEqual({error, 'UNKNOWN_COMMAND'}, protocol_codec:decode_request(proto_20_pb, 2000, <<>>)),
+    ?assertEqual({error, 'INVALID_STATE'}, role_handler:handle(2001, #{}, #{phase => connected})).
+
+role_response_fixture_test() ->
+    Data = #{role_id => 101, name => <<"Player101">>, level => 7, exp => 42, created_at => 123},
+    Body = protocol_codec:encode_response(proto_20_pb, 2001, Data),
+    ?assertEqual(<<8, 101, 18, 9, "Player101", 24, 7, 32, 42, 40, 123>>, Body),
+    ?assertEqual(<<29,0,0,0,209,7,42,0,0,0,0,0,0,0,Body/binary>>, packet(2001, 42, Body)).

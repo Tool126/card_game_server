@@ -1,14 +1,15 @@
 # 从启动到第一条心跳，读懂卡牌游戏服务端
 
-**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、登出和顶号。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。角色进程已能在服内独立启动。正式账号系统、数据库和卡牌对局还没有接入。
+**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出和顶号。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统、数据库和卡牌对局还没有接入。
 
-假设你要写游戏的启动界面。界面上有三行字，默认服务能让前两行亮起来。
+假设你要写游戏的启动界面。界面上有四行字，默认服务能让前两行亮起来。
 
 | 界面想显示什么 | 客户端需要看到什么 | 当前结果 |
 | --- | --- | --- |
 | 已连接 | WebSocket 握手成功，双方选定 `card-game.v2` | 能做到 |
 | 服务器时间 | 发送 `1001`，读出响应里的 `server_time` | 能做到 |
 | 登录成功 | 发送 `1101`，收到角色 ID | 测试环境可用，首次自动建角，随后绑定会话 |
+| 我的角色 | 发送 `2001`，收到角色资料 | 登录后可用，由当前角色进程读取 |
 
 整篇跟着同一条请求走。客户端问“现在几点了”，用 `1001` 表示要做的事，用 `42` 标记这一次提问。等响应回来，我们要知道谁收到了问题、哪行 Erlang 取了时间、客户端怎么认出这是给自己的回答。
 
@@ -44,7 +45,7 @@ curl --fail http://127.0.0.1:8080/health/ready
 node scripts/protocol_smoke.mjs ws://127.0.0.1:8080/ws
 ~~~
 
-`127.0.0.1` 表示本机，`8080` 是服务监听的端口号。前两条命令各发一次 HTTP 请求，分别打印 `live` 和 `ready`。最后一条运行仓库里的 [测试客户端](../scripts/protocol_smoke.mjs)，建立一条 WebSocket 连接，依次发 12 条消息，检查回包，最后主动断开。
+`127.0.0.1` 表示本机，`8080` 是服务监听的端口号。前两条命令各发一次 HTTP 请求，分别打印 `live` 和 `ready`。最后一条运行仓库里的 [测试客户端](../scripts/protocol_smoke.mjs)，建立一条 WebSocket 连接，依次发 15 条消息，检查回包，最后主动断开。
 
 下面摘自一次本地运行，左边是客户端给用例起的名字，右边是它收到的游戏包，用十六进制显示。
 
@@ -109,7 +110,7 @@ websocket_handle/2
         └── packet/3
 ~~~
 
-`handle/3` 的 `3` 表示它接收三个参数。`State` 是连接处理器交给下一次回调的数据。每条连接独立保存传输方式、建立时间和阶段。心跳保持这份状态不变。登录后才会加上角色 ID 和绑定引用。
+`handle/3` 的 `3` 表示它接收三个参数。`State` 是连接处理器交给下一次回调的数据。每条连接独立保存传输方式、建立时间和阶段。心跳保持这份状态不变。登录后才会加上角色 ID、角色进程 PID 和绑定引用。
 
 ### 网关、协议和业务怎么分工
 
@@ -119,12 +120,13 @@ websocket_handle/2
 | [src/protocol/](../apps/card_game_server/src/protocol/) | 游戏包头、按组分发和 Protobuf 编解码 | `mapping` 通过 `Cmd div 100` 选出 handler 和编解码模块 |
 | [src/mod/network/](../apps/card_game_server/src/mod/network/) | 第 10 组网络协议 | `network_handler` 把 1001 交给 `network:heartbeat/0` 读取服务器时间 |
 | [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，首次自动建角，再由 `session_mgr` 登记连接 |
-| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 保存角色记录，`role_sup` 按需为每个 ID 启动一个 `role` |
+| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 保存角色记录，`role_sup` 按需为每个 ID 启动一个 `role`，`role_handler` 把 2001 交给 `role:query/1` |
 
 客户端请求和进程通知走两条路径。
 
 ~~~text
 客户端发 1101 → websocket_handle/2 → protocol → session_handler:handle/3 → session:login/2
+客户端发 2001 → websocket_handle/2 → protocol → role_handler:handle/3 → role:query/1
 管理器通知顶号 → websocket_info/2 → session:matches_binding/2 → 匹配后发送 1105 并关闭
 ~~~
 
@@ -154,6 +156,7 @@ websocket_handle/2
 | 谁处理登录和登出 | [session.erl](../apps/card_game_server/src/mod/session/session.erl) 的 `login/2` 和 `logout/1` |
 | 谁判断账号属于哪条连接 | [session_mgr.erl](../apps/card_game_server/src/mod/session/session_mgr.erl) 的 `handle_call/3` 与 `release/3` |
 | 会话消息在哪里定义 | [proto_11.proto](../apps/card_game_server/proto/proto_11.proto) |
+| 如何查询自己的角色 | [proto_20.proto](../apps/card_game_server/proto/proto_20.proto)、[role_handler.erl](../apps/card_game_server/src/mod/role/role_handler.erl) 和 [role.erl](../apps/card_game_server/src/mod/role/role.erl) |
 | 消息结构、错误码在哪里定义 | [proto_10.proto](../apps/card_game_server/proto/proto_10.proto) 和 [common.proto](../apps/card_game_server/proto/common.proto) |
 | 谁把 Erlang map 转成字节 | `src/generated/proto_10_pb.erl`，由 gpb 生成，心跳调用 `encode_msg/2` 和 `decode_msg/2` |
 
@@ -232,10 +235,10 @@ message Proto_1002 {
 回到终端 A 的前三条命令。你写的是文本文件，Erlang 虚拟机执行的是编译得到的 `.beam` 文件。**rebar3** 是本项目用来下载依赖、执行生成器、编译、跑测试和打包的工具。
 
 ~~~text
-手写的 proto/common.proto、proto/proto_10.proto、proto/proto_11.proto
+手写的 proto/common.proto、proto/proto_10.proto、proto/proto_11.proto、proto/proto_20.proto
        │  gpb 根据消息定义生成 Erlang 函数
        ▼
-生成 common_pb、proto_10_pb、proto_11_pb        手写的 Erlang 模块
+生成 common_pb、proto_10_pb、proto_11_pb、proto_20_pb        手写的 Erlang 模块
        └───────────────────┬───────────────────────┘
                            ▼ 编译
                     各模块的 .beam 文件
@@ -799,26 +802,31 @@ A 和 B 先分别用测试凭据登录角色 101 和 102。新老玩家都发 `1
 session:login/2
   → verify(Ticket)                验证凭据，得到 {ok, 101}
   → role_mgr:ensure_role(101)     没有记录就创建，已有记录保持原样
-  → session_mgr:bind(101)         把当前连接登记为 101 的持有者
+  → role_sup:start_for_login(101) 启动或复用角色进程 P
+  → session_mgr:bind(101, P)      连接向 P 发起绑定
+  → role:handle_call/3            P 确认自己管理 101
+  → session_mgr:claim/4           P 请求管理器登记，收到新的绑定引用
   → 返回 1101                     客户端读到 role_id = 101
 ~~~
+
+A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可以用请求编号 42。A 的连接状态里记着角色进程 P，B 的连接状态里记着另一个 PID。各自的 `role_handler:handle/3` 调用 `role:query/1`，由角色进程核对发起调用的连接 PID、角色 ID 和绑定引用。A 收到 `Player101`，B 收到 `Player102`。普通查询不用排队经过全服共用的 `session_mgr`。
 
 脚本最后让 B 和 C 同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。两条连接都能收到登录成功，随后先完成绑定的连接会收到顶号通知，只有最后一条仍然在线。
 
 假设 A 已登录账号 101，B 也想登录这个账号。
 
-1. A 的连接状态包含 `phase => authenticated`、`role_id => 101` 和 `binding_ref => RefA`。管理器在 `bindings` 中记着 `101 => {PidA, RefA}`。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
-2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后先用 `role_mgr:ensure_role(101)` 确认角色数据，再调用 `session_mgr:bind(101)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
-3. 管理器串行处理登记。账号 101 换成 `{PidB, RefB}`，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
+1. A 的连接状态包含 `phase => authenticated`、`role_id => 101`、`role_pid => P` 和 `binding_ref => RefA`。管理器在 `bindings` 中保存对应的连接、角色进程及两个监控引用。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
+2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后先用 `role_mgr:ensure_role(101)` 确认角色数据，找到已有的 P，再调用 `session_mgr:bind(101, P)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
+3. 管理器串行处理登记。角色 101 继续由 P 处理，连接换成 B，绑定引用换成 RefB，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
 4. A 的 [websocket_info/2](../apps/card_game_server/src/gateway/websocket_handler.erl) 调用 `session:matches_binding/2` 核对引用，匹配时由网关发出游戏推送 `1105`，请求编号为 0。接着用 WebSocket 关闭码 `4001` 结束连接。即使 A 还来得及发送登出，管理器也会拒绝旧的 PID 和引用，B 仍然可以正常登出。
-5. B 发 `1102`，管理器解除登记。B 回到 `connected`，可以沿用同一条连接再次登录。若连接进程异常退出，管理器会收到 `DOWN`，也能清理登记。
+5. B 发 `1102`，管理器解除登记，通知 P 核对 RefB 后退出，内存记录仍在。B 回到 `connected`，可以沿用同一条连接再次登录。若连接进程异常退出，管理器会收到 `DOWN`，也能清理登记。
 
-**如果 B 等不到登录结果，A 会被顶掉吗？** 关键在于管理器是否已经提交登记。B 最多等 1 秒，超时后尝试取消。管理器和 B 通过同一个原子变量争取提交或取消的权利，只有一方能成功。
+**如果 B 等不到登录结果，A 会被顶掉吗？** 关键在于管理器是否已经提交登记。角色确认与登记共用 1 秒期限，超时后尝试取消。管理器和 B 通过同一个原子变量争取提交或取消的权利，只有一方能成功。
 
-- B 先取消，管理器后来取到请求也不会替换 A。B 收到错误码 10，可以稍后在同一连接重试。
+- B 先取消，管理器后来取到请求也不会替换 A。若角色尚未响应，B 收到错误码 15。若请求已进入会话登记阶段，B 收到错误码 10。两种情况均可在同一连接重试。
 - 管理器先提交，A 可能已经收到顶号通知。这时 B 等不到结果会收到错误码 11，连接按 1011 关闭。管理器通过进程监控清理 B 的登记。登出超时也按 11 处理。
 
-当前断线后立即清理会话。用户重新连接时需要再次登录。
+当前断线后立即清理会话并通知角色进程退出。如果是角色进程先崩溃，管理器收到该角色的 `DOWN`，向当前连接发送 `{role_down, Ref}`。网关核对引用后以 `1011` 关闭，其他角色不受影响。重新连接时需要再次登录。
 
 ### 实验五，分清角色记录和角色进程
 
@@ -839,7 +847,7 @@ erl -noshell -pa _build/prod/rel/card_game_server/lib/*/ebin -eval '
     halt().'
 ~~~
 
-`role_mgr:ensure_role(101)` 在角色不存在时写入一份记录。你会看到名字 `<<"Player101">>`、等级 1、经验 0 和创建时间。`role_sup:start_role(101)` 才启动运行中的角色，同一 ID 不能启动第二个。停止这个 PID 后，原记录仍能读到。当前 `1101` 已确认角色记录并绑定会话，启动独立角色进程留到批次 6。
+`role_mgr:ensure_role(101)` 在角色不存在时写入一份记录。你会看到名字 `<<"Player101">>`、等级 1、经验 0 和创建时间。`role_sup:start_role(101)` 才启动运行中的角色，同一 ID 不能启动第二个。停止这个 PID 后，原记录仍能读到。实际登录走 `role_sup:start_for_login/1`。它将新进程的启动确认延迟到绑定成功，防止断开的连接留下无人使用的角色。在线角色由会话管理器按绑定引用释放，不能用服内 `role:stop/1` 直接停止。
 
 ## 15. 停止服务
 
@@ -861,4 +869,4 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 2. **想知道某个协议为什么没有进入业务函数，先看哪里？** 先看有没有握手成功、是否收到 `1002`。如果原因为 `UNKNOWN_COMMAND`，先查 `.proto` 是否定义并编译了该命令，再查对应组的 `handle/3` 有没有匹配这条命令。如果原因为 `MALFORMED_MESSAGE`，查客户端发出的正文和 `.proto` 定义是否一致。
 3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 路由，在 `network.erl` 实现对应业务函数，同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
 
-当前可以用合成账号完成首次登录自动建角、登出和重复登录接管，还可以在服内启动和读取角色。**下一步是登录时加载该账号唯一的角色，并把角色和会话绑定。** 详见[实施计划](implementation-plan.md)。
+当前可以用合成账号完成首次登录自动建角、绑定角色进程、查询、接管和登出。**下一步是会话有效期和失效通知。** 详见[实施计划](implementation-plan.md)。

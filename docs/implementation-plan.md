@@ -33,7 +33,7 @@
 
 `gen_server` 的消息回调保留兜底分支。未知同步请求由 `handle_call/3` 回复 `{reply, {error, bad_request}, State}`，避免调用方一直等待。未知异步消息由 `handle_cast/2` 和 `handle_info/2` 返回 `{noreply, State}`。三者都保留原状态。`bad_request` 仅用于进程间调用，不作为游戏协议错误码发送。
 
-[网关](../apps/card_game_server/src/gateway/)负责 HTTP 和 WebSocket 收发。游戏命令按组进入 `mod/`，组内 handler 负责路由和协议适配。心跳由 `network_handler` 路由到 [network:heartbeat/0](../apps/card_game_server/src/mod/network/network.erl)。登录由 `session_handler` 路由到 [session:login/2](../apps/card_game_server/src/mod/session/session.erl)，由 `session` 检查连接状态和验证凭据。验证通过后调用 `role_mgr:ensure_role/1` 初始化缺失的角色记录，再交给 `session_mgr` 绑定连接。
+[网关](../apps/card_game_server/src/gateway/)负责 HTTP 和 WebSocket 收发。游戏命令按组进入 `mod/`，组内 handler 负责路由和协议适配。心跳由 `network_handler` 路由到 [network:heartbeat/0](../apps/card_game_server/src/mod/network/network.erl)。登录由 `session_handler` 路由到 [session:login/2](../apps/card_game_server/src/mod/session/session.erl)，由 `session` 检查连接状态和验证凭据。验证通过后调用 `role_mgr:ensure_role/1` 初始化缺失的角色记录，再由 `role_sup` 启动或复用对应角色进程，角色进程向 `session_mgr` 确认归属。
 
 按需创建文件。单服一个账号对应一个角色，使用 `role` 表示单个角色进程。`role_mgr` 维护内存角色记录，`role_sup` 按 `role_id` 监督动态角色进程。后续玩家私有的背包和卡牌数据计划由各自的角色进程管理。
 
@@ -58,7 +58,7 @@
 ### 协议与配置
 
 - 每条 WebSocket 二进制消息携带 `[Len:32/little][Cmd:16/little][RequestId:64/little][Protobuf Body]`。Len 为后续字节数，正文由 Cmd 和收发方向决定。客户端与服务端共享 .proto 和协议号表，通过 `card-game.v2` 协商线格式。新增业务命令时明确方向、认证要求和字段布局。默认本地调试用 WS，已支持通过配置切换到 WSS。详见[协议编号与 WSS 改造](protocol.md)。
-- 按 `Cmd div 100` 分组，每组独立定义 `proto_<组号>.proto`。`mapping` 按组选择处理模块和 gpb 模块。`protocol_codec` 检查方向并调用生成的编解码函数，各组的 `handle/3` 匹配完整 Cmd 和解码后的参数。每个命令号用一个外层 `Proto_<命令号>` 组织消息。请求和成功响应共用命令号，直接编解码内部的 `Request` 或 `Response`。当前 10 组由连接进程处理，已接入 1001 心跳和 1002 通用错误。11 组由会话业务函数检查登录和登出状态。后续角色业务由角色进程处理。
+- 按 `Cmd div 100` 分组，每组独立定义 `proto_<组号>.proto`。`mapping` 按组选择处理模块和 gpb 模块。`protocol_codec` 检查方向并调用生成的编解码函数，各组的 `handle/3` 匹配完整 Cmd 和解码后的参数。每个命令号用一个外层 `Proto_<命令号>` 组织消息。请求和成功响应共用命令号，直接编解码内部的 `Request` 或 `Response`。当前 10 组由连接进程处理，已接入 1001 心跳和 1002 通用错误。11 组由会话业务函数检查登录和登出状态。20 组的 2001 由角色进程核对绑定并返回当前资料。
 - 配置分为部署参数和静态数据。release 使用 OTP 配置，应用读取环境变量并校验端口、超时和数据库连接参数。静态数据先以少量 JSON 样例演示校验、加载和按 ID 查找，构建中运行同一校验入口，覆盖唯一键、类型、范围及引用关系。后续需要表格编辑时，用 CSV 导出步骤生成同格式 JSON。只有实测启动或查询开销达到瓶颈时，再引入 Erlang 常量模块或运行时只读缓存，生成输出保持可复现。 [rebar3 release 配置](https://rebar3.org/docs/deployment/releases/) · [OTP 27](https://www.erlang.org/downloads/27)。
 
 ### 状态与持久化
@@ -69,7 +69,7 @@
 
 ## 逐模块执行顺序
 
-**当前在阶段 3，批次 1～5 已实现，下一步是[批次 6 登录接入角色](session-plan.md#批次-6-登录接入角色)。** 测试 WSS 已能验证首次登录自动初始化、重复登录接管和登出。现在登录只保证角色记录存在，`role` 进程还需在服内单独启动。
+**当前在阶段 3，批次 1～7 已实现，下一步是[批次 8 会话失效与通知](session-plan.md#批次-8-会话失效与通知)。** 测试 WSS 已能验证首次登录自动初始化、角色进程绑定、查询自己的角色、重复登录接管和登出。
 
 | 阶段 | 工作内容 | 阶段验收 |
 | --- | --- | --- |
@@ -82,12 +82,12 @@
 
 ### 后续批次
 
-按下表顺序推进，具体模块、异常分支和测试见[阶段 3 分批实施与验收](session-plan.md#4-分批实施与验收)。下表均为待实施内容。批次 11～14 是后续阶段的初步安排。
+按下表顺序推进，具体模块、异常分支和测试见[阶段 3 分批实施与验收](session-plan.md#4-分批实施与验收)。批次 6～7 已完成，批次 8 起待实施。批次 11～14 是后续阶段的初步安排。
 
 | 批次 | 交付内容 | 通过条件 |
 | --- | --- | --- |
-| [6](session-plan.md#批次-6-登录接入角色) | 登录时启动或复用唯一的 `role`，绑定连接并处理退出 | 同号接管复用 PID，失败不误踢，登出及断线能回收 |
-| [7](session-plan.md#批次-7-查询自己的角色) | 新增 `2001`，由当前角色进程返回自己的资料 | 未登录、已登出或被替换的连接无法查询，两个玩家互不串号 |
+| [6](session-plan.md#批次-6-登录接入角色) 已完成 | 登录时启动或复用唯一的 `role`，绑定连接并处理退出 | 同号接管复用 PID，失败不误踢，登出及断线能回收 |
+| [7](session-plan.md#批次-7-查询自己的角色) 已完成 | 新增 `2001`，由当前角色进程返回自己的资料 | 未登录、已登出或被替换的连接无法查询，两个玩家互不串号 |
 | [8](session-plan.md#批次-8-会话失效与通知) | 统一失效清理，接入会话有效期和 `1104` 通知 | 角色崩溃或会话到期后立即失权，旧事件不会影响新会话 |
 | [9](session-plan.md#批次-9-断线恢复) | 意外断线后允许新连接用 `1103` 恢复，轮换恢复凭据 | 窗口内角色 PID 不变，同一凭据只能成功一次，超时后回收 |
 | [10](session-plan.md#批次-10-阶段联调与验收) | 完成真实 WSS、多连接、监督树故障及发布包回归 | [验收剧本](session-plan.md#5-验收剧本与回退)通过，无残留绑定或孤立角色进程 |
@@ -102,4 +102,4 @@
 
 ## 现有验证范围
 
-当前验证覆盖固定包头、Protobuf 生成、固定字节样例、WS/WSS 心跳往返、TLS 证书校验、连接关闭、测试账号的并发首次登录与会话接管、角色进程互斥和故障隔离。MySQL 8.4、真实认证与角色恢复的端到端验证留待对应阶段。
+当前验证覆盖固定包头、Protobuf 生成、固定字节样例、WS/WSS 心跳往返、TLS 证书校验、连接关闭、测试账号的并发首次登录与会话接管、角色进程互斥、查询鉴权、退出清理和故障隔离。MySQL 8.4、真实认证与角色恢复的端到端验证留待对应阶段。

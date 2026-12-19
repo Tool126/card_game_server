@@ -21,7 +21,7 @@
 
 ### 旧客户端如何升级
 
-1. 从 [proto/](../apps/card_game_server/proto) 取得 `common.proto`、`proto_10.proto` 和 `proto_11.proto`，重新生成客户端语言的类型。移除旧的 `proto_100` 类型引用。已在旧版本构建过的服务端工作区最好在切换分支前执行 `rebar3 clean`，避免删除旧 schema 后插件找不到对应的旧生成文件。
+1. 从 [proto/](../apps/card_game_server/proto) 取得 `common.proto`、`proto_10.proto`、`proto_11.proto` 和 `proto_20.proto`，重新生成客户端语言的类型。移除旧的 `proto_100` 类型引用。已在旧版本构建过的服务端工作区最好在切换分支前执行 `rebar3 clean`，避免删除旧 schema 后插件找不到对应的旧生成文件。
 2. 在握手时声明 `card-game.v2`。只声明 v1 或没有声明子协议，会在 HTTP 升级阶段收到 400。如果客户端同时声明 v1 和 v2，服务端选择 v2，客户端要按协商结果发包。
 3. 发送 `1001` 并用 `Proto_1001.Request` 编码。正常响应按 `Proto_1001.Response` 解析。先识别响应 Cmd，再决定正文类型，这样才能单独处理 `1002`。
 4. 选择对应地址和信任的 CA。默认开发地址为 `ws://127.0.0.1:8080/ws`，随文示例为 `wss://localhost:8443/ws`。协议版本和地址需要各自配置。
@@ -52,7 +52,7 @@ Cmd rem 100.         %% 1，组内第一个操作
 | 20000～59999 | 跨服和大型玩法等扩展 | 待分配 |
 | 60000～65535 | 系统保留 | 暂不分配 |
 
-**当前已注册 10 组和 11 组。** 表中其余功能是编号规划。玩法一致、仅奖励或开放时间不同的活动，可以共享协议，用正文中的活动 ID 区分。
+**当前已注册 10、11 和 20 组。** 表中其余功能是编号规划。玩法一致、仅奖励或开放时间不同的活动，可以共享协议，用正文中的活动 ID 区分。
 
 | Cmd | 功能与方向 | 当前状态 |
 | --- | --- | --- |
@@ -65,7 +65,7 @@ Cmd rem 100.         %% 1，组内第一个操作
 | 1105 | 顶号通知，仅服务端发送 | 已接入，Push 后关闭旧连接 |
 | 1106 | 原独立注册命令 | 已移除，返回 `UNKNOWN_COMMAND` |
 | 1201～1204 | 预留 | 单服单角色无需选角，12 组未注册 |
-| 2001 | 查询自己的角色，客户端发送空请求 | [批次 7 计划](session-plan.md#批次-7-查询自己的角色)，20 组尚未注册，当前返回 `UNKNOWN_MODULE` |
+| 2001 | 查询自己的角色，客户端发送空请求 | 已接入，要求当前连接已登录且仍持有该角色 |
 
 以后新增操作，先在表中确定所属功能和方向，再修改对应组的 `.proto` 和处理模块。响应与请求共用命令号，主动推送可以单独定义 `Push`。组内未注册的命令无法仅凭一个合法的编号被执行。
 
@@ -73,9 +73,9 @@ Cmd rem 100.         %% 1，组内第一个操作
 
 客户端与服务端共享 [proto_11.proto](../apps/card_game_server/proto/proto_11.proto)。握手后连接处于 `connected`。游戏心跳随时可发，身份保持不变。
 
-**客户端升级**需要重新生成三份协议的类型，并更新收包逻辑。保留 `card-game.v2`、原包头和请求格式。新老玩家直接发 `1101`，登录响应保留 `role_id` 的字段号和二进制编码。重新生成类型后同步更新字段访问。旧版会话客户端依赖的 `result` 已移除，请与服务端同步升级。1101 和 1102 的成功响应都用 `reserved` 禁止复用旧字段号 1 和名称 `result`。
+**客户端升级**需要重新生成四份协议的类型，并更新收包逻辑。保留 `card-game.v2`、原包头和请求格式。新老玩家直接发 `1101`，登录响应保留 `role_id` 的字段号和二进制编码。重新生成类型后同步更新字段访问。旧版会话客户端依赖的 `result` 已移除，请与服务端同步升级。1101 和 1102 的成功响应都用 `reserved` 禁止复用旧字段号 1 和名称 `result`。
 
-- `1101.Request` 字段 1 为 `bytes ticket`，允许 1～512 字节。服务端从验证结果取得角色 ID。首次登录自动初始化角色，已有角色保留进度。绑定连接成功回 `1101`，`Proto_1101.Response` 只返回字段 2 的 `uint64 role_id`。
+- `1101.Request` 字段 1 为 `bytes ticket`，允许 1～512 字节。服务端从验证结果取得角色 ID。首次登录自动初始化角色，已有角色保留进度。启动或复用角色进程并绑定连接后回 `1101`，`Proto_1101.Response` 只返回字段 2 的 `uint64 role_id`。
 - `1102.Request` 和 `1102.Response` 正文都为空。收到与请求编号一致的 `1102` 表示登出成功，连接回到 `connected`。
 - 收到 `1002`，用 `Proto_1002.Response` 解析原命令号 `cmd` 和公共错误码 `code`。包头可信时保留原请求编号。除会话结果不确定外，业务失败后连接状态保持不变。包头、方向和正文检查先于业务校验。
 
@@ -94,13 +94,36 @@ Cmd rem 100.         %% 1，组内第一个操作
 | 登出结果不确定 | 1002 | `08 CE 08 10 0B` | `cmd = 1102, SESSION_UNAVAILABLE = 11` |
 | 登录业务返回非法错误码 | 1002 | `08 CD 08 10 0C` | `cmd = 1101, INTERNAL_ERROR = 12` |
 
-- 角色检查和初始化最多等待 1 秒。收到错误码 15 时，当前连接仍处于 `connected`，原有在线连接不受影响。角色记录一旦写入就会保留，即使随后绑定失败，重试登录也会复用该记录。原注册错误码 13、14 保留不用。
-- 验证凭据最多等待 2 秒。登录登记与登出各自最多等待 1 秒。收到错误码 10 可在原连接稍后重试。收到 11 后丢弃本地登录状态，重新连接并登录。服务端依次发送错误包和关闭帧（码 `1011`），断网时不能保证两者都送达。
+- 角色初始化、读取记录和启动进程分别设有 1 秒等待上限。登录收到错误码 15 时，当前连接仍处于 `connected`，原有在线连接不受影响。角色记录一旦写入就会保留，即使随后绑定失败，重试登录也会复用该记录。原注册错误码 13、14 保留不用。
+- 验证凭据最多等待 2 秒。角色确认与会话登记共用 1 秒期限，登出最多等待 1 秒。收到错误码 10 可在原连接稍后重试。收到 11 后丢弃本地登录状态，重新连接并登录。服务端依次发送错误包和关闭帧（码 `1011`），断网时不能保证两者都送达。
 - 错误码 12 表示业务返回值不符合约定。客户端可提示服务异常，避免自动重复提交。服务端记录命令号，便于定位对应的 handler。
 
 - `1105.Push` 的 `RequestId` 为 0，正文为 `08 01`，表示 `REPLACED`。旧连接随后收到 WebSocket 关闭码 `4001`。网络中断时可能收不到推送，旧绑定依然失效。客户端反向发送 1105 会得到 `INVALID_DIRECTION`。
 
 完整字节样例见 [session_smoke.mjs](../scripts/session_smoke.mjs)。执行 `rebar3 ct` 可验证客户端收发。
+
+### 20 组的角色查询
+
+[proto_20.proto](../apps/card_game_server/proto/proto_20.proto) 定义了 `Proto_2001.Request` 和 `Proto_2001.Response`。登录成功后，客户端发送空正文。目标角色取自连接状态，额外的未知字段不会改变查询目标。角色进程核对调用者 PID、角色 ID 和绑定引用，返回下列字段。
+
+| 字段号 | 类型与名称 | 含义 |
+| --- | --- | --- |
+| 1 | `uint64 role_id` | 与本次登录返回的 ID 一致 |
+| 2 | `string name` | UTF-8 角色名称 |
+| 3 | `uint32 level` | 初始等级 1 |
+| 4 | `uint64 exp` | 初始经验 0，proto3 编码时可省略 |
+| 5 | `int64 created_at` | 首次创建记录的 Unix 秒数 |
+
+下表给出 RequestId 为 42 的完整游戏包。成功样例使用测试数据 `Player101`、等级 7、经验 42、创建时间 123，与 [EUnit 固定字节测试](../apps/card_game_server/test/session_tests.erl) 一致。
+
+| 场景 | 十六进制 |
+| --- | --- |
+| 2001 请求 | `0a000000d1072a00000000000000` |
+| 2001 成功 | `1d000000d1072a0000000000000008651209506c617965723130311807202a287b` |
+| 1002，未登录、已登出或已被替换，`INVALID_STATE` | `0f000000ea032a0000000000000008d10f1007` |
+| 1002，查询超时，`ROLE_UNAVAILABLE` | `0f000000ea032a0000000000000008d10f100f` |
+
+查询最多等待 1 秒，不会重新建角或绑定。若角色进程退出，管理器撤销对应会话，网关核对引用后以 `1011` 关闭连接，客户端重新连接并登录。当前尚未发送 `1104` 通知。
 
 ## 3. 按代码顺序改造协议
 
@@ -127,6 +150,7 @@ lookup(Cmd) ->
 
 group(10) -> {ok, network_handler, proto_10_pb};
 group(11) -> {ok, session_handler, proto_11_pb};
+group(20) -> {ok, role_handler, proto_20_pb};
 group(_) -> {error, 'UNKNOWN_MODULE'}.
 ~~~
 
@@ -139,6 +163,7 @@ group(_) -> {error, 'UNKNOWN_MODULE'}.
 | 1003 | `{ok, network_handler, proto_10_pb}` | 组内未实现，返回 `UNKNOWN_COMMAND` |
 | 1101 | `{ok, session_handler, proto_11_pb}` | 校验状态、传输方式和凭据，确认角色记录后绑定连接 |
 | 1201 | `{error, 'UNKNOWN_MODULE'}` | 12 组尚未登记，跳过组内处理 |
+| 2001 | `{ok, role_handler, proto_20_pb}` | 通过绑定的角色进程读取自己的资料 |
 
 [network_handler.erl](../apps/card_game_server/src/mod/network/network_handler.erl) 返回 `{reply, ReplyMap, NewState}`。公共组件编码响应，协议层带回原 Cmd 和 RequestId。返回 `{error, Code}` 时，协议层保留原状态，统一编码 `1002`。即使原包头损坏、找不到组，也可以直接使用 10 组的错误协议。具体调用见[心跳流程](current-workflow.md#第五步解码后交给业务模块)。
 
@@ -334,7 +359,7 @@ NODE_EXTRA_CA_CERTS="$PWD/_local/certs/ca.crt" \
 _build/prod/rel/card_game_server/bin/card_game_server eval 'ranch:get_port(gateway).'
 ~~~
 
-应分别得到 `live`、`ready`、12 条样例输出和 `8443`。如果本机 localhost 只解析到 IPv6，可改用 `127.0.0.1`，开发证书的 SAN 同时覆盖这个地址。`NODE_EXTRA_CA_CERTS` 在 Node 进程启动时加入开发 CA，本例只对这一条命令生效，见 [Node.js 命令行文档](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)。
+应分别得到 `live`、`ready`、15 条样例输出和 `8443`。如果本机 localhost 只解析到 IPv6，可改用 `127.0.0.1`，开发证书的 SAN 同时覆盖这个地址。`NODE_EXTRA_CA_CERTS` 在 Node 进程启动时加入开发 CA，本例只对这一条命令生效，见 [Node.js 命令行文档](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)。
 
 想确认是哪个 TLS 版本在工作，可以检查一次握手。
 
@@ -366,7 +391,7 @@ scripts/test_transport.sh
 | [配置单元测试](../apps/card_game_server/test/game_config_tests.erl) | 检查明文模式、未知模式、证书缺失或格式错误、空闲超时和消息大小边界，以及最大登录请求能否放入最小允许的消息上限 |
 | [test_transport.sh](../scripts/test_transport.sh) | 临时创建 CA 和证书，检查缺失、损坏或不匹配的私钥，依次启动 WS/WSS，测试结束关闭应用并清理临时目录 |
 | [check_transport.mjs](../scripts/check_transport.mjs) | 两种模式的健康检查、子协议拒绝和协商、并发连接、登录拒绝和旧注册命令拒绝、文本和超限关闭。另对加密入口验证 TLS 1.2、1.3，拒绝不受信任的 CA、错误主机名以及明文 WebSocket |
-| [protocol_smoke.mjs](../scripts/protocol_smoke.mjs) | 两种模式各发送 12 组相同应用层消息，逐字节检查错误回包，解析心跳响应并按本机发送和接收时间检查秒数 |
+| [protocol_smoke.mjs](../scripts/protocol_smoke.mjs) | 两种模式各发送 15 组相同应用层消息，逐字节检查错误回包，解析心跳响应并按本机发送和接收时间检查秒数 |
 
 两组测试中，未知命令的回复都应为 `0f000000ea032a0000000000000008eb071004`。真实心跳的最后几字节随时间变化，检查时不要把时间写死。脚本最后一次心跳成功，也说明发送坏包后仍然可以复用连接。
 
