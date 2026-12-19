@@ -2,22 +2,36 @@
 -module(role).
 -behaviour(gen_server).
 
--export([start_link/2, attach/5, query/1, get_info/1, stop/1]).
+-export([start_link/2, prepare/4, attach/5, query/1, update_progress/4, get_info/1, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(CALL_TIMEOUT, 1000).
 
 %% 只允许监督进程启动，防止绕过以角色 ID 为键的子进程查重。
--spec start_link(role_mgr:data(), {pid(), reference(), integer()}) ->
+-spec start_link(role_mgr:role_id(), {pid(), reference(), integer()}) ->
     {ok, pid()} | {error, term()} | ignore.
-start_link(Data, {Caller, Ref, Deadline}) ->
+start_link(RoleId, {Caller, Ref, Deadline}) ->
     case self() =:= whereis(role_sup) of
         false -> {error, bad_request};
         true ->
             case is_process_alive(Caller) andalso erlang:monotonic_time(millisecond) < Deadline of
-                true -> gen_server:start_link(?MODULE, {Data, Ref}, []);
+                true -> gen_server:start_link(?MODULE, {RoleId, Ref}, []);
                 false -> ignore
             end
+    end.
+
+%% 不在 supervisor 的启动回调中等待读库。并发登录只采用首份成功加载的资料。
+-spec prepare(pid(), reference(), local | login, role_mgr:role_id()) ->
+    ok | {error, not_found | 'ROLE_UNAVAILABLE' | bad_request}.
+prepare(Pid, Ref, Mode, RoleId) ->
+    Result = case Mode of
+        local -> role_mgr:load(RoleId);
+        login -> role_mgr:load_or_create(RoleId)
+    end,
+    case {Mode, Result} of
+        %% 同一连接随后发送 attach，邮箱顺序保证先加载再绑定。无需在两者之间等待回执。
+        {login, {ok, Data}} -> gen_server:cast(Pid, {loaded, Ref, Data});
+        _ -> request(Pid, {prepare, Ref, Result})
     end.
 
 -spec attach(pid(), role_mgr:role_id(), session_mgr:intent(), integer(), reference()) ->
@@ -27,10 +41,21 @@ attach(Pid, RoleId, Intent, Deadline, Gate) ->
 
 %% 客户端只能查询当前绑定，不能复用不带身份的服内读取接口。
 -spec query(map()) -> {ok, role_mgr:data()} | {error, 'INVALID_STATE' | 'ROLE_UNAVAILABLE'}.
-query(#{phase := authenticated, role_id := RoleId, role_pid := Pid, binding_ref := Ref})
+query(Auth) ->
+    bound_request(Auth, query).
+
+%% 服内业务根据当前版本计算目标进度。重试必须沿用原版本和目标值。
+-spec update_progress(map(), pos_integer(), pos_integer(), non_neg_integer()) ->
+    {ok, role_mgr:data()} | {error, bad_request | version_conflict | commit_unknown |
+                            'INVALID_STATE' | 'ROLE_UNAVAILABLE'}.
+update_progress(Auth, Version, Level, Exp) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?CALL_TIMEOUT,
+    bound_request(Auth, {update_progress, Version, Level, Exp, Deadline}).
+
+bound_request(#{phase := authenticated, role_id := RoleId, role_pid := Pid, binding_ref := Ref}, Action)
         when is_pid(Pid), is_reference(Ref) ->
-    request(Pid, {query, RoleId, Ref});
-query(_) ->
+    request(Pid, {bound, RoleId, Ref, Action});
+bound_request(_, _) ->
     {error, 'INVALID_STATE'}.
 
 -spec get_info(pid()) -> {ok, role_mgr:data()} | {error, 'ROLE_UNAVAILABLE'}.
@@ -67,10 +92,18 @@ unavailable(Pid, {stop, _}) ->
 unavailable(_Pid, _Message) ->
     {error, 'ROLE_UNAVAILABLE'}.
 
-init({Data, Ref}) ->
+init({RoleId, Ref}) ->
     %% 启动成功与调用者拿到 PID 之间仍可能断开，未获确认的进程自行回收。
-    Timer = erlang:start_timer(?CALL_TIMEOUT, self(), start_timeout),
-    {ok, #{data => Data, pending => {Ref, Timer}}}.
+    Timer = erlang:start_timer(2 * ?CALL_TIMEOUT, self(), start_timeout),
+    {ok, #{loading => RoleId, pending => {Ref, Timer}}}.
+
+handle_call({prepare, Ref, {ok, #{role_id := Id} = Data}}, _From,
+        #{loading := Id, pending := {Ref, _}} = State) ->
+    {reply, ok, loaded(Data, State)};
+handle_call({prepare, Ref, {error, _} = Error}, _From, #{loading := _, pending := {Ref, _}} = State) ->
+    {stop, normal, Error, State};
+handle_call({prepare, _, {error, _} = Error}, _From, State) ->
+    {reply, Error, State};
 
 %% 角色确认身份后才提交。等待期间管理器只发异步通知，不会同步回调此进程。
 handle_call({attach, RoleId, Intent, Deadline, Gate}, {Conn, _}, #{data := #{role_id := RoleId}} = State)
@@ -87,19 +120,19 @@ handle_call({attach, RoleId, Intent, Deadline, Gate}, {Conn, _}, #{data := #{rol
     end;
 handle_call({attach, _RoleId, _Intent, _Deadline, _Gate}, _From, State) ->
     {reply, {error, 'ROLE_UNAVAILABLE'}, State};
-handle_call({query, RoleId, Ref}, {Conn, _},
+handle_call({bound, RoleId, Ref, Action}, {Conn, _},
         #{binding := #{conn := Conn, ref := Ref, gate := Gate, expires_at := ExpiresAt, manager := Manager},
-          data := #{role_id := RoleId} = Data} = State) ->
+          data := #{role_id := RoleId}} = State) ->
     %% 管理器异常退出时来不及撤销 Gate，监督树关闭旧连接前也必须拒绝查询。
     case whereis(session_mgr) =:= Manager andalso session_mgr:active(Gate)
             andalso not session:expired(erlang:monotonic_time(millisecond), ExpiresAt) of
-        true -> {reply, {ok, Data}, State};
+        true -> bound_action(Action, State);
         false -> {reply, {error, 'INVALID_STATE'}, State}
     end;
-handle_call({query, _, _}, _From, State) ->
+handle_call({bound, _, _, _}, _From, State) ->
     {reply, {error, 'INVALID_STATE'}, State};
-handle_call(get_info, _From, #{data := Data} = State) ->
-    {reply, {ok, Data}, State};
+handle_call(get_info, _From, #{data := _} = State) ->
+    bound_action(query, State);
 handle_call({stop, _}, _From, #{binding := _} = State) ->
     {reply, {error, 'ROLE_UNAVAILABLE'}, State};
 handle_call({stop, Deadline}, _From, State) when is_integer(Deadline) ->
@@ -111,11 +144,39 @@ handle_call({stop, Deadline}, _From, State) when is_integer(Deadline) ->
 handle_call(_Request, _From, State) ->
     {reply, {error, bad_request}, State}.
 
+%% COMMIT 回执丢失时，旧快照不能再用于查询。下次读取先核对，写入则由版本条件核对。
+bound_action(query, #{refresh := true, data := #{role_id := Id}} = State) ->
+    case role_mgr:load(Id) of
+        {ok, Data} -> {reply, {ok, Data}, confirmed(Data, State)};
+        {error, _} -> {reply, {error, 'ROLE_UNAVAILABLE'}, State}
+    end;
+bound_action(query, #{data := Data} = State) ->
+    {reply, {ok, Data}, State};
+bound_action({update_progress, Version, Level, Exp, Deadline}, #{data := #{role_id := Id}} = State)
+        when is_integer(Deadline) ->
+    case role_mgr:update_progress(Id, Version, Level, Exp, Deadline) of
+        {ok, Data} -> {reply, {ok, Data}, confirmed(Data, State)};
+        {error, {version_conflict, Current}} ->
+            {reply, {error, version_conflict}, confirmed(Current, State)};
+        {error, commit_unknown} = Error -> {reply, Error, State#{refresh => true}};
+        {error, _} = Error -> {reply, Error, State}
+    end;
+bound_action(_, State) ->
+    {reply, {error, bad_request}, State}.
+
+confirmed(Data, State) ->
+    maps:remove(refresh, State#{data := Data}).
+
+loaded(Data, State) ->
+    (confirm_start(maps:remove(loading, State)))#{data => Data}.
+
+%% 已在线的进程忽略并发登录读到的快照，防止覆盖刚提交的进度。
+handle_cast({loaded, Ref, #{role_id := Id} = Data}, #{loading := Id} = State) when is_reference(Ref) ->
+    Timer = erlang:start_timer(?CALL_TIMEOUT, self(), start_timeout),
+    {noreply, (loaded(Data, State))#{pending => {Ref, Timer}}};
 handle_cast(_Message, State) ->
     {noreply, State}.
 
-handle_info({started, Ref}, #{pending := {Ref, _}} = State) ->
-    {noreply, confirm_start(State)};
 handle_info({detach, Ref}, #{binding := #{ref := Ref} = Binding} = State) ->
     {noreply, State#{binding := maps:remove(conn, Binding)}};
 handle_info({release, Ref}, #{binding := #{ref := Ref}} = State) ->

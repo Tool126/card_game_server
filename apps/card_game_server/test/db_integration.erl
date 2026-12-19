@@ -18,6 +18,7 @@ run() ->
         schema(),
         role_data(),
         isolation(),
+        rollback(),
         recovery()
     after
         ok = application:stop(card_game_server)
@@ -116,6 +117,35 @@ isolation() ->
     {ok, _, [[1]]} = db:query(<<"SELECT level FROM roles WHERE role_id = 101">>, []),
     io:format("Connection reset, saturation, caller exit and query timeout passed~n").
 
+rollback() ->
+    {ok, Original} = role_mgr:load(101),
+    Write = fun(Query) ->
+        ok = Query(<<"UPDATE roles SET level = ?, version = version + 1 WHERE role_id = ?">>, [9, 101]),
+        {ok, _, [[9, 2]]} = Query(<<"SELECT level, version FROM roles WHERE role_id = ?">>, [101])
+    end,
+    {error, cancelled} = db:transaction(fun(Query) ->
+        Write(Query),
+        {error, cancelled}
+    end, 1000),
+    {ok, Original} = role_mgr:load(101),
+    {error, {mysql, 3819, _}} = db:transaction(fun(Query) ->
+        Write(Query),
+        Query(<<"UPDATE roles SET level = 0 WHERE role_id = ?">>, [101])
+    end, 1000),
+    {ok, Original} = role_mgr:load(101),
+    {error, unavailable} = db:transaction(fun(Query) ->
+        Write(Query),
+        error(simulated_failure)
+    end, 1000),
+    {ok, Original} = role_mgr:load(101),
+    {error, timeout} = db:transaction(fun(Query) ->
+        Write(Query),
+        receive after 2000 -> {ok, late} end
+    end, 200),
+    await(fun db:ready/0),
+    {ok, Original} = role_mgr:load(101),
+    io:format("Business rejection, SQL failure, exception and transaction timeout rollback passed~n").
+
 recovery() ->
     Pool = whereis(db_pool),
     RoleManager = whereis(role_mgr),
@@ -138,6 +168,7 @@ recovery() ->
     503 = status("/health/ready"),
     {error, 'ROLE_UNAVAILABLE'} = role_mgr:load(102),
     {error, 'ROLE_UNAVAILABLE'} = role_mgr:ensure_role(104),
+    {error, 'ROLE_UNAVAILABLE'} = role:update_progress(Online, 1, 9, 120),
     %% 另一条连接的登录请求经协议层返回 1002，在线连接继续从角色进程查询。
     Parent = self(),
     spawn_link(fun() ->
@@ -160,11 +191,20 @@ recovery() ->
     {ok, Original} = role_mgr:load(102),
     {ok, _} = session:logout(Online),
     {ok, _, [[101]]} = db:query(<<"SELECT role_id FROM roles WHERE role_id = ?">>, [101]),
-    %% 用测试数据模拟已有进度，批次 12 不开放修改角色的游戏协议。
-    ok = db:query(<<"UPDATE roles SET level = ?, exp = ?, version = ? WHERE role_id = ?">>,
-                  [7, 42, 5, 101]),
     {ok, 101, Token, Saved} = session:login(<<101:64>>, connected()),
-    {ok, #{level := 7, exp := 42, created_at := 123}} = role:query(Saved),
+    {ok, #{version := 1} = Initial} = role:query(Saved),
+    command("mysql", "--execute=INSERT INTO card_game.schema_migrations (version) VALUES (2)"),
+    {error, 'ROLE_UNAVAILABLE'} = role:update_progress(Saved, 1, 7, 42),
+    {ok, Initial} = role:query(Saved),
+    command("mysql", "--execute=DELETE FROM card_game.schema_migrations WHERE version = 2"),
+    {ok, Initial} = role_mgr:load(101),
+    Updated = Initial#{level := 7, exp := 42, version := 2},
+    {ok, Updated} = role:update_progress(Saved, 1, 7, 42),
+    {ok, Updated} = role:update_progress(Saved, 1, 7, 42),
+    {error, version_conflict} = role:update_progress(Saved, 1, 8, 55),
+    {ok, Updated} = role:query(Saved),
+    {ok, Updated} = role_mgr:load(101),
+    io:format("Progress commit, identical retry and version conflict passed~n"),
     io:format("Pool restart, database outage, login rejection and online query passed~n"),
     Token.
 
@@ -178,6 +218,8 @@ parallel_queries(OldToken) ->
         {ok, #{level := 7, exp := 42, created_at := 123}} = role:query(Saved),
         {ok, _} = session:logout(Saved),
         blocked_insert(),
+        concurrent_updates(),
+        lost_commit_reply(),
         Parent = self(),
         spawn_link(fun() ->
             Result = db_pool:run(fun(Conn) ->
@@ -235,6 +277,67 @@ blocked_insert() ->
     await(fun() -> length(maps:get(idle, sys:get_state(db_pool))) =:= 3 end),
     io:format("Blocked role insert, timeout isolation and retry passed~n").
 
+concurrent_updates() ->
+    ok = role_mgr:ensure_role(106),
+    Parent = self(),
+    Writers = [spawn_link(fun() ->
+        receive go -> ok end,
+        Result = role_db:update_progress(106, 1, 2, Exp, 1000),
+        Parent ! {self(), Result}
+    end) || Exp <- [11, 12]],
+    [Pid ! go || Pid <- Writers],
+    Results = [receive {Pid, R} -> R after 2000 -> error(writer_timeout) end || Pid <- Writers],
+    {ok, #{version := 2, level := 2} = Record} = role_mgr:load(106),
+    [{error, {version_conflict, Record}}, {ok, Record}] = lists:sort(Results),
+    {ok, #{version := 3, level := 16#FFFFFFFF, exp := 16#FFFFFFFFFFFFFFFF}} =
+        role_db:update_progress(106, 2, 16#FFFFFFFF, 16#FFFFFFFFFFFFFFFF, 1000),
+    io:format("Concurrent version check and unsigned progress bounds passed~n").
+
+%% 用行锁控制提交时机。只暂停池进程，连接和执行事务的任务仍可完成工作。
+lost_commit_reply() ->
+    {ok, 107, _, Auth} = session:login(<<107:64>>, connected()),
+    {ok, #{version := 1} = Original} = role:query(Auth),
+    Pool = whereis(db_pool),
+    Parent = self(),
+    spawn_link(fun() ->
+        db_pool:run(fun(Conn) ->
+            ok = mysql:query(Conn, <<"START TRANSACTION">>),
+            {ok, _, [[107]]} = mysql:query(Conn, <<"SELECT role_id FROM roles WHERE role_id = 107 FOR UPDATE">>),
+            Parent ! {locked, self()},
+            receive release -> ok end,
+            mysql:query(Conn, <<"ROLLBACK">>)
+        end, 3000)
+    end),
+    Holder = receive {locked, Pid} -> Pid after 1000 -> error(no_lock) end,
+    spawn_link(fun() ->
+        await(fun() -> map_size(maps:get(jobs, sys:get_state(Pool))) =:= 2 end),
+        ok = sys:suspend(Pool),
+        Holder ! release,
+        await(fun() ->
+            {messages, Messages} = process_info(Pool, messages),
+            lists:any(fun
+                ({done, _, {ok, #{role_id := 107, version := 2}}}) -> true;
+                (_) -> false
+            end, Messages)
+        end),
+        exit(Pool, kill)
+    end),
+    {error, commit_unknown} = role:update_progress(Auth, 1, 4, 88),
+    #{data := Original, refresh := true} = sys:get_state(maps:get(role_pid, Auth)),
+    await(fun() ->
+        New = whereis(db_pool),
+        is_pid(New) andalso New =/= Pool andalso length(maps:get(idle, sys:get_state(New))) =:= 3
+    end),
+    Saved = Original#{level := 4, exp := 88, version := 2},
+    command("mysql", "--execute=INSERT INTO card_game.schema_migrations (version) VALUES (2)"),
+    {error, 'ROLE_UNAVAILABLE'} = role:query(Auth),
+    command("mysql", "--execute=DELETE FROM card_game.schema_migrations WHERE version = 2"),
+    {ok, Saved} = role:query(Auth),
+    {ok, Saved} = role:update_progress(Auth, 1, 4, 88),
+    {ok, Saved} = role_mgr:load(107),
+    {ok, _} = session:logout(Auth),
+    io:format("Lost commit acknowledgement, readback and idempotent retry passed~n").
+
 command(Name, Arg) ->
     Bin = filename:join(os:getenv("TEST_MYSQL_BIN"), Name),
     Config = filename:join(os:getenv("TEST_MYSQL_DIR"), "my.cnf"),
@@ -285,6 +388,8 @@ wss() ->
     try
         await(fun() -> length(maps:get(idle, sys:get_state(db_pool))) =:= 20 end),
         {error, not_found} = role_mgr:load(103),
+        {ok, _, [[Updated]]} = db:query(<<"SELECT updated_at FROM roles WHERE role_id = ?">>, [101]),
+        true = Updated > 124,
         Url = "wss://127.0.0.1:" ++ integer_to_list(ranch:get_port(gateway)) ++ "/ws",
         Env = [{"NODE_EXTRA_CA_CERTS", filename:join(CertDir, "ca.crt")},
                {"CARD_GAME_DB_PASSWORD", false}],
@@ -298,7 +403,7 @@ wss() ->
         await(fun() -> supervisor:which_children(role_sup) =:= [] end),
         {ok, _, [[1]]} = db:query(<<"SELECT COUNT(*) FROM roles WHERE role_id = ?">>, [103]),
         {ok, #{name := <<"Player103">>, level := 1, exp := 0}} = role_mgr:load(103),
-        {ok, _, [[<<"existing">>, 7, 42, 123, 124, 5]]} =
+        {ok, _, [[<<"existing">>, 7, 42, 123, Updated, 2]]} =
             db:query(<<"SELECT name, level, exp, created_at, updated_at, version "
                        "FROM roles WHERE role_id = ?">>, [101]),
         io:format("WSS MySQL restart, repeat login and 20 concurrent first logins passed~n")

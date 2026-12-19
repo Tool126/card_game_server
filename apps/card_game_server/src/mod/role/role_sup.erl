@@ -23,45 +23,41 @@ start_role(RoleId) ->
 start_for_login(RoleId) ->
     case start_role(RoleId, login) of
         {ok, Pid} -> {ok, Pid};
-        {error, {already_started, Pid}} -> {ok, Pid};
         {error, _} -> {error, 'ROLE_UNAVAILABLE'}
     end.
 
-start_role(RoleId, Mode) ->
-    %% 先确定监督进程，避免把重启前读到的数据交给新的监督树。
+%% 先按 ID 占用唯一的子进程，再由调用方读库。等待启动期间旧进程仍可能提交进度。
+start_role(RoleId, Mode) when is_integer(RoleId), RoleId > 0, RoleId =< 16#FFFFFFFFFFFFFFFF ->
     case whereis(?MODULE) of
         undefined -> {error, 'ROLE_UNAVAILABLE'};
-        Sup ->
-            maybe
-                {ok, Data} ?= role_data(RoleId, Mode),
-                start_child(Sup, Data, Mode)
-            end
-    end.
+        Sup -> start_child(Sup, RoleId, Mode)
+    end;
+start_role(_, _) ->
+    {error, bad_request}.
 
-role_data(RoleId, local) -> role_mgr:load(RoleId);
-role_data(RoleId, login) -> role_mgr:load_or_create(RoleId).
-
-start_child(Sup, #{role_id := RoleId} = Data, Mode) ->
+start_child(Sup, RoleId, Mode) ->
     Ref = make_ref(),
     Deadline = erlang:monotonic_time(millisecond) + ?START_TIMEOUT,
-    Start = {role, start_link, [Data, {self(), Ref, Deadline}]},
+    Start = {role, start_link, [RoleId, {self(), Ref, Deadline}]},
     Child = #{id => RoleId, start => Start, restart => temporary},
     case bounded_call(fun() -> supervisor:start_child(Sup, Child) end, ?START_TIMEOUT) of
         {ok, Pid} when is_pid(Pid) ->
-            %% 调用方可能在等待结果时被挂起，不能确认已经超时的启动。
-            case erlang:monotonic_time(millisecond) < Deadline andalso is_process_alive(Pid) of
-                true ->
-                    case Mode of
-                        local -> Pid ! {started, Ref};
-                        login -> ok
-                    end,
-                    {ok, Pid};
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> prepare(Pid, RoleId, Mode, Ref);
                 false -> {error, 'ROLE_UNAVAILABLE'}
             end;
+        {error, {already_started, Pid}} when Mode =:= login ->
+            prepare(Pid, RoleId, login, Ref);
         {error, {already_started, Pid}} ->
             {error, {already_started, Pid}};
         _ ->
             {error, 'ROLE_UNAVAILABLE'}
+    end.
+
+prepare(Pid, RoleId, Mode, Ref) ->
+    case role:prepare(Pid, Ref, Mode, RoleId) of
+        ok -> {ok, Pid};
+        {error, _} = Error -> Error
     end.
 
 -spec ready() -> boolean().

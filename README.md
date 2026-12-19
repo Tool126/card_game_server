@@ -87,9 +87,9 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 ## MySQL 基础设施
 
-默认关闭，原有 WS 和 WSS 启动命令仍然可用。批次 11 新增[连接池](apps/card_game_server/src/db/)、[建表 SQL](apps/card_game_server/priv/sql/001_create_roles.sql) 和[配置示例](config/sys.mysql.config.example)。批次 12 接入[角色加载](apps/card_game_server/src/mod/role/role_db.erl)。启用后，`1101` 验证成功再查库，缺少角色时自动创建。`2001` 从在线角色进程读取。
+默认关闭，原有 WS 和 WSS 启动命令仍然可用。批次 11 新增[连接池](apps/card_game_server/src/db/)、[建表 SQL](apps/card_game_server/priv/sql/001_create_roles.sql) 和[配置示例](config/sys.mysql.config.example)。批次 12 接入[角色加载](apps/card_game_server/src/mod/role/role_db.erl)。启用后，`1101` 验证成功再查库，缺少角色时自动创建。`2001` 通常从在线角色进程读取。批次 13 接入[进度更新事务](docs/mysql.md#进度更新事务)，由服内业务调用 `role:update_progress/4`。已有开发库需要为游戏账号补齐 `roles` 表的 UPDATE 权限。
 
-本机有 MySQL 8.4 完整二进制目录时，可运行以下独立验收。脚本创建临时实例，在本机随机端口验证建表、参数化查询、超时、断库恢复、WSS 并发建角和重启后登录，结束后清理。默认从 `_local/mysql84` 读取程序，其他位置可设置 `MYSQL_BASEDIR`。详见[配置、启动及故障处理](docs/mysql.md)。
+本机有 MySQL 8.4 完整二进制目录时，可运行以下独立验收。脚本创建临时实例，在本机随机端口验证建表、参数化查询、事务回滚、版本冲突、提交回执丢失、断库恢复、WSS 并发建角和重启后加载进度，结束后清理。默认从 `_local/mysql84` 读取程序，其他位置可设置 `MYSQL_BASEDIR`。详见[配置、启动及故障处理](docs/mysql.md)。
 
 ~~~sh
 scripts/test_mysql.sh
@@ -99,7 +99,7 @@ scripts/test_mysql.sh
 
 [proto_11.proto](apps/card_game_server/proto/proto_11.proto) 定义了登录 `1101`、登出 `1102`、断线恢复 `1103`、失效通知 `1104` 和顶号通知 `1105`。同一账号由最后成功登录的连接持有。登出保留连接并清除恢复资格。详见[会话流程](docs/current-workflow.md#实验四两个客户端登录同一账号)。
 
-**新老玩家都只发一次 `1101`**。客户端通过 WSS 提交 1～512 字节的 ticket。服务端验证凭据取得 `RoleId`，首次登录自动创建角色，已有角色保留原进度。角色数据就绪后启动或复用唯一的角色进程，绑定成功才返回 `role_id` 和 `resume_token`。如果角色服务不可用，返回 `ROLE_UNAVAILABLE = 15`，可在原连接重试。
+**新老玩家都只发一次 `1101`**。客户端通过 WSS 提交 1～512 字节的 ticket。服务端验证凭据取得 `RoleId`，首次登录自动创建角色，已有角色保留原进度。先按 ID 启动或复用唯一角色进程，数据就绪且绑定成功才返回 `role_id` 和 `resume_token`。如果角色服务不可用，返回 `ROLE_UNAVAILABLE = 15`，可在原连接重试。
 
 默认由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 在内存中保存记录，管理器或服务重启后记录丢失。启用 MySQL 后，重启需重新发 `1101` 登录，服务端会读回原有资料。数据库不可用时登录返回 `ROLE_UNAVAILABLE`，不会在内存中新建角色。同号接管复用 [role](apps/card_game_server/src/mod/role/role.erl) 进程并更换绑定引用。登出或恢复窗口结束后释放进程，记录保留。
 

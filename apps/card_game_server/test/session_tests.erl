@@ -347,6 +347,47 @@ with_online(Lifetime, Test) ->
         gen_server:stop(Roles)
     end.
 
+progress_update_test() ->
+    with_online(fun(State, Auth) ->
+        {ok, #{version := 1} = Initial} = role:query(Auth),
+        lists:foreach(fun({Version, Level, Exp}) ->
+            ?assertEqual({error, bad_request}, role:update_progress(Auth, Version, Level, Exp))
+        end, [{0, 1, 1}, {1 bsl 64, 1, 1}, {1, 0, 1}, {1, 1 bsl 32, 1},
+              {1, 1, -1}, {1, 1, 1 bsl 64}, {1, 1, 1.0}]),
+        ?assertEqual({error, 'INVALID_STATE'}, role:update_progress(State, 1, 1, 5)),
+        ?assertEqual({error, 'INVALID_STATE'}, role:update_progress(Auth#{role_id := 102}, 1, 1, 5)),
+        Parent = self(),
+        spawn_link(fun() -> Parent ! {foreign, role:update_progress(Auth, 1, 1, 5)} end),
+        receive {foreign, Result} -> ?assertEqual({error, 'INVALID_STATE'}, Result)
+        after 1500 -> error(no_reply) end,
+        ?assertEqual({ok, Initial}, role_mgr:load(101)),
+        Saved = Initial#{level := 7, exp := 42, version := 2},
+        ?assertEqual({ok, Saved}, role:update_progress(Auth, 1, 7, 42)),
+        ?assertEqual({ok, Saved}, role:update_progress(Auth, 1, 7, 42)),
+        ?assertEqual({error, version_conflict}, role:update_progress(Auth, 1, 7, 43)),
+        ?assertEqual({error, version_conflict}, role:update_progress(Auth, 3, 1, 0)),
+        ?assertEqual({ok, Saved}, role:query(Auth)),
+        ?assertEqual({ok, Saved}, role_mgr:load(101)),
+        {ok, _} = session:logout(Auth),
+        {ok, 101, _, Again} = session:login(<<101>>, State),
+        ?assertEqual({ok, Saved}, role:query(Again)),
+        ?assertMatch({ok, #{version := 3}},
+            role:update_progress(Again, 2, 16#FFFFFFFF, 16#FFFFFFFFFFFFFFFF))
+    end).
+
+queued_update_timeout_test() ->
+    with_online(fun(_, #{role_pid := Pid} = Auth) ->
+        Before = role:query(Auth),
+        ok = sys:suspend(Pid),
+        try
+            ?assertEqual({error, 'ROLE_UNAVAILABLE'}, role:update_progress(Auth, 1, 3, 5))
+        after
+            sys:resume(Pid)
+        end,
+        ?assertEqual(Before, role:query(Auth)),
+        ?assertEqual(Before, role_mgr:load(101))
+    end).
+
 %% 即使旧连接尚未处理顶号通知，它也不能再查询、登出或停止角色。
 role_takeover_test() ->
     with_online(fun(State, #{role_pid := Pid, binding_ref := OldRef} = Old) ->
@@ -362,6 +403,7 @@ role_takeover_test() ->
             ?assertEqual(Pid, maps:get(role_pid, Current)),
             ?assertNotEqual(OldRef, maps:get(binding_ref, Current)),
             ?assertEqual({error, 'INVALID_STATE'}, role:query(Current)),
+            ?assertEqual({error, 'INVALID_STATE'}, role:update_progress(Old, 1, 9, 70)),
             ?assertEqual({packet(1002, <<8,209,15,16,7>>), Old}, send(2001, <<>>, Old)),
             ?assertEqual({error, 'INVALID_STATE'}, session:logout(Old)),
             ok = session:disconnect(Old),
@@ -414,6 +456,7 @@ delayed_expiry_test() ->
             Wait = erlang:start_timer(ExpiresAt, self(), deadline, [{abs, true}]),
             receive {timeout, Wait, deadline} -> ok after 2000 -> error(no_deadline) end,
             ?assertEqual({packet(1002, <<8, 209, 15, 16, 7>>), Auth}, send(2001, <<>>, Auth)),
+            ?assertEqual({error, 'INVALID_STATE'}, role:update_progress(Auth, 1, 9, 70)),
             ?assert(is_process_alive(Pid))
         after
             sys:resume(session_mgr)

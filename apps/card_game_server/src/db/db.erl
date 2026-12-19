@@ -1,7 +1,7 @@
 %% 供服内模块使用。SQL 模板和参数分开传递，连接由池独占分配。
 -module(db).
 
--export([config/1, ready/0, query/2, with_connection/2]).
+-export([config/1, ready/0, query/2, with_connection/2, transaction/2]).
 
 -spec config(term()) -> {ok, disabled | map()} | {error, {invalid_config, mysql, atom()}}.
 config(disabled) ->
@@ -45,26 +45,73 @@ ready() ->
 
 -type result() :: ok | {ok, [binary()], [list()]} |
     {error, busy | unavailable | timeout | bad_request | {mysql, integer(), binary()}}.
+-define(OPEN, 0).
+-define(COMMITTING, 1).
+-define(CANCELLED, 2).
+
 -type query_fun() :: fun((iodata(), list()) -> result()).
 
 %% 多条相关语句共用一条连接和一个超时预算。回调内的 Query 只在本次租用期间有效。
 %% 每条语句各自提交，禁止把回调当成事务或将 Query 带出回调。
 -spec with_connection(fun((query_fun()) -> term()), pos_integer()) -> term().
 with_connection(Fun, Timeout) when is_function(Fun, 1), is_integer(Timeout), Timeout > 0 ->
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    db_pool:run(fun(Conn) ->
-        Owner = self(),
-        Fun(fun
-            (Sql, Params) when self() =:= Owner, is_list(Params) ->
-                case erlang:monotonic_time(millisecond) < Deadline of
-                    true -> execute(Conn, template(Sql), Params);
-                    false -> {error, timeout}
-                end;
-            (_, _) -> {error, bad_request}
-        end)
-    end, Timeout);
+    Deadline = now_ms() + Timeout,
+    db_pool:run(fun(Conn) -> Fun(query_fun(Conn, Deadline)) end, Timeout);
 with_connection(_, _) ->
     {error, bad_request}.
+
+%% 仅用于事务内的参数化读写。回调返回 {ok, Value} 才提交，驱动不自动重试。
+%% 超时与提交可能同时发生。先拿到 Gate 的一方决定是否还能发出 COMMIT。
+-spec transaction(fun((query_fun()) -> {ok, term()} | {error, term()}), pos_integer()) ->
+    {ok, term()} | {error, term()}.
+transaction(Fun, Timeout) when is_function(Fun, 1), is_integer(Timeout), Timeout > 0 ->
+    Deadline = now_ms() + Timeout,
+    Gate = atomics:new(1, []),
+    Result = db_pool:run(fun(Conn) ->
+        Work = fun() ->
+            Result = Fun(query_fun(Conn, Deadline)),
+            finish_transaction(Result, Gate, Deadline)
+        end,
+        case mysql:transaction(Conn, Work, 0) of
+            {atomic, Value} -> {ok, Value};
+            {aborted, {throw, {rollback, Reason}}} -> {error, Reason};
+            {aborted, _} -> {error, unavailable}
+        end
+    end, Timeout),
+    case Result of
+        {ok, _} -> Result;
+        {error, _} ->
+            case atomics:compare_exchange(Gate, 1, ?OPEN, ?CANCELLED) of
+                ?COMMITTING -> {error, commit_unknown};
+                ok -> Result
+            end
+    end;
+transaction(_, _) ->
+    {error, bad_request}.
+
+finish_transaction({ok, Value}, Gate, Deadline) ->
+    case now_ms() < Deadline andalso atomics:compare_exchange(Gate, 1, ?OPEN, ?COMMITTING) =:= ok of
+        true -> Value;
+        false -> throw({rollback, timeout})
+    end;
+finish_transaction({error, Reason}, _, _) ->
+    throw({rollback, Reason});
+finish_transaction(_, _, _) ->
+    throw({rollback, bad_request}).
+
+query_fun(Conn, Deadline) ->
+    Owner = self(),
+    fun
+        (Sql, Params) when self() =:= Owner, is_list(Params) ->
+            case now_ms() < Deadline of
+                true -> execute(Conn, template(Sql), Params);
+                false -> {error, timeout}
+            end;
+        (_, _) -> {error, bad_request}
+    end.
+
+now_ms() ->
+    erlang:monotonic_time(millisecond).
 
 %% 单条参数化语句。超时或连接断开时，调用方不能推断写操作没有提交。
 -spec query(iodata(), list()) -> result().

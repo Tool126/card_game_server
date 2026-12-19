@@ -91,7 +91,7 @@ TCP 在这里提供按顺序传输的字节流。WebSocket 让双方在一条连
 ~~~text
 运行中的进程关系（简化）
 card_game_server_sup                 顶层监督进程
-├── role_mgr                        管理内存记录或选择 MySQL 读取路径
+├── role_mgr                        管理内存记录或选择 MySQL 读写路径
 ├── session_mgr                     所有连接共享的账号登记
 ├── role_sup                        按 ID 监督角色进程，刚启动时没有子进程
 ├── Ranch 网关监督子树
@@ -122,7 +122,7 @@ websocket_handle/2
 | [src/mod/network/](../apps/card_game_server/src/mod/network/) | 第 10 组网络协议 | `network_handler` 把 1001 交给 `network:heartbeat/0` 读取服务器时间 |
 | [src/mod/session/](../apps/card_game_server/src/mod/session/) | 第 11 组账号会话 | `session_handler` 把 1101 交给 `session:login/2` 核对状态和凭据，首次自动建角，再由 `session_mgr` 登记连接 |
 | [src/db/](../apps/card_game_server/src/db/) | MySQL 连接与查询 | 顶层直接监督连接池，`db_pool` 分配连接，`db` 提供配置校验、就绪检查和参数化查询 |
-| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 提供统一的角色读取和初始化接口，`role_db` 负责角色 SQL，`role_sup` 按需为每个 ID 启动一个 `role`，`role_handler` 把 2001 交给 `role:query/1` |
+| [src/mod/role/](../apps/card_game_server/src/mod/role/) | 角色数据与进程 | `role_mgr` 提供统一的初始化、读取和进度更新接口，`role_db` 负责角色 SQL，`role_sup` 按需为每个 ID 启动一个 `role`，`role_handler` 把 2001 交给 `role:query/1` |
 
 客户端请求和进程通知走两条路径。
 
@@ -817,8 +817,9 @@ A 和 B 先分别用测试凭据登录角色 101 和 102。新老玩家都发 `1
 session:login/2
   → verify(Ticket)                验证凭据，得到 {ok, 101}
   → role_sup:start_for_login(101)
-      → role_mgr:load_or_create(101) 读取记录，缺失时自动创建
       → 启动或复用角色进程 P
+      → role:prepare/4 调用 role_mgr:load_or_create(101)，缺失时自动创建
+      → 给 P 发送加载结果，已有资料的 P 保留当前进度
   → session_mgr:bind(101, P)      连接向 P 发起绑定
   → role:handle_call/3            P 确认自己管理 101
   → session_mgr:claim/5           P 登记成功，收到绑定引用、绝对截止时间和管理器 PID
@@ -834,7 +835,7 @@ A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可�
 假设 A 已登录账号 101，B 也想登录这个账号。
 
 1. A 的连接状态包含 `phase => authenticated`、`role_id => 101`、`role_pid => P` 和 `binding_ref => RefA`。管理器在 `bindings` 中保存对应的连接、角色进程及两个监控引用。这里的引用来自 `monitor(process, PidA)`，只在服务器内部使用。
-2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后，`role_sup:start_for_login(101)` 先调用 `role_mgr:load_or_create(101)` 取得资料，找到已有的 P，再调用 `session_mgr:bind(101, P)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
+2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后，`role_sup:start_for_login(101)` 找到已有的 P，再通过 `role:prepare/4` 读取资料。读取成功后，连接调用 `session_mgr:bind(101, P)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
 3. 管理器串行处理登记。角色 101 继续由 P 处理，连接换成 B，绑定引用换成 RefB，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
 4. A 的 [websocket_info/2](../apps/card_game_server/src/gateway/websocket_handler.erl) 调用 `session:matches_binding/2` 核对引用，匹配时由网关发出游戏推送 `1105`，请求编号为 0。接着用 WebSocket 关闭码 `4001` 结束连接。即使 A 还来得及发送登出，管理器也会拒绝旧的 PID 和引用，B 仍然可以正常登出。
 5. B 发 `1102`，管理器解除登记，通知 P 核对 RefB 后退出，角色记录仍在。B 回到 `connected`，可以沿用同一条连接再次登录。若已登录的连接进程异常退出，管理器会收到 `DOWN`，会话进入待恢复状态。
@@ -918,4 +919,8 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 [阶段 3 联调记录](session-plan.md#批次-10-阶段联调与验收)列出了接管、掉线、恢复、失效、回收和重启的检查结果。想跟着看进程数量的变化，可以按 [README](../README.md#回归与本机负载测试) 运行负载测试，在 Common Test 的 `session_suite.load.html` 中搜索 `active=`。玩家掉线后，在线数减少，待恢复数增加，角色进程还在。登出后两种会话数和角色进程数都归零，角色记录仍在 `role_mgr` 的内存里。
 
-**批次 12 已接通 MySQL 建角和加载。** 比如角色 102 已在线，此时停掉本机测试数据库，live 为 200，ready 为 503。另一条连接尝试登录 102 会收到错误码 15，原连接仍能发 `2001` 从角色进程读取资料。数据库恢复后，连接池会重新建连，ready 恢复为 200。重启游戏服后，旧恢复凭据失效，重新发 `1101` 可以读回数据库中的资料。详见[MySQL 实验](mysql.md)和[实施计划](implementation-plan.md#后续批次)。
+**批次 13 已接入等级和经验的更新事务。** 假设角色 101 现在是版本 1。服内业务在连接进程中调用 `role:update_progress(Auth, 1, 7, 42)`。角色进程核对连接身份，数据库按原版本写入等级 7、经验 42 和新版本 2。提交成功后才更新进程中的资料。客户端发 `2001` 能看到新等级和经验。版本号只在服务器内部使用。
+
+如果数据库已经提交，回执却丢了，服务端就不能继续把进程中的旧等级发给客户端。下一次查询会先回数据库核对，无法核对时返回错误码 15。用同一组参数重试时，当前版本已是 2 且进度完全相同，服务端直接确认已有结果。详见[进度更新事务](mysql.md#进度更新事务)。
+
+**断库时，已经确认的在线资料仍可查询。** 比如角色 102 已在线，此时停掉本机测试数据库，live 为 200，ready 为 503。另一条连接尝试登录 102 会收到错误码 15，原连接仍能发 `2001` 从角色进程读取资料。数据库恢复后，连接池会重新建连，ready 恢复为 200。重启游戏服后，旧恢复凭据失效，重新发 `1101` 可以读回数据库中的资料。详见[MySQL 实验](mysql.md)和[实施计划](implementation-plan.md#后续批次)。

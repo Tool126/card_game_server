@@ -8,7 +8,7 @@ role_lifecycle_test() ->
         ok = role_mgr:ensure_role(101),
         ?assertEqual([], supervisor:which_children(role_sup)),
         {ok, Data} = role_mgr:load(101),
-        ?assertEqual({error, bad_request}, role:start_link(Data, {self(), make_ref(), 0})),
+        ?assertEqual({error, bad_request}, role:start_link(101, {self(), make_ref(), 0})),
         {ok, Pid} = role_sup:start_role(101),
         ?assertMatch({ok, #{restart := temporary}}, supervisor:get_childspec(role_sup, 101)),
         ?assertEqual({error, bad_request}, gen_server:call(Pid, unknown)),
@@ -83,14 +83,35 @@ crash_isolation_test() ->
 unconfirmed_role_is_reaped_test() ->
     with_roles(fun() ->
         ok = role_mgr:ensure_role(101),
-        {ok, Data} = role_mgr:load(101),
         Deadline = erlang:monotonic_time(millisecond) + 1000,
-        Start = {role, start_link, [Data, {self(), make_ref(), Deadline}]},
+        Start = {role, start_link, [101, {self(), make_ref(), Deadline}]},
         {ok, Pid} = supervisor:start_child(role_sup, #{id => 101, start => Start, restart => temporary}),
         Ref = monitor(process, Pid),
-        Pid ! {started, make_ref()},
+        ?assertEqual({error, bad_request}, role:prepare(Pid, make_ref(), local, 101)),
+        ok = role:prepare(Pid, make_ref(), login, 101),
         receive {'DOWN', Ref, process, Pid, normal} -> ok after 2000 -> error(role_alive) end,
         await_removed(101)
+    end).
+
+%% 模拟旧角色在新的启动请求排队期间提交进度。新进程必须读到新版本。
+queued_start_reads_latest_test() ->
+    with_roles(fun() ->
+        ok = role_mgr:ensure_role(101),
+        Sup = whereis(role_sup),
+        Parent = self(),
+        ok = sys:suspend(Sup),
+        try
+            spawn_link(fun() -> Parent ! {started, role_sup:start_role(101)} end),
+            Deadline = erlang:monotonic_time(millisecond) + 1000,
+            await_request(Sup, Deadline),
+            {ok, #{version := 2}} = role_mgr:update_progress(101, 1, 7, 42, Deadline)
+        after
+            sys:resume(Sup)
+        end,
+        receive
+            {started, {ok, Pid}} -> ?assertEqual(role_mgr:load(101), role:get_info(Pid))
+        after 1500 -> error(no_start)
+        end
     end).
 
 queued_start_timeout_test() ->

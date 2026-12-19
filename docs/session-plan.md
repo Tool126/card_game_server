@@ -108,7 +108,7 @@ card_game_server_sup
 
 ## 4. 分批实施与验收
 
-批次 1～10 已完成。阶段 4 的 [MySQL 基础设施和角色加载](mysql.md) 已完成，后续进度更新事务安排见[总计划](implementation-plan.md#后续批次)。
+批次 1～10 已完成。阶段 4 的 [MySQL 基础设施、角色加载和进度更新事务](mysql.md) 已完成，后续发布验收安排见[总计划](implementation-plan.md#后续批次)。
 
 ### 批次 1 连接状态与校验入口
 
@@ -259,4 +259,4 @@ scripts/test_transport.sh
 
 专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103 已支持断线恢复，1106 已移除并返回 `UNKNOWN_COMMAND`。客户端以非零请求编号发送 1104、1105 返回 `INVALID_DIRECTION`。
 
-每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。批次 11～12 在独立测试库复用内存实现的契约测试，并单独验证并发建角、断库和重启读取。批次 13 将验证进度更新事务、回滚和提交结果不确定时的核对。
+每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。批次 11～12 在独立测试库复用内存实现的契约测试，并单独验证并发建角、断库和重启读取。批次 13 已验证进度更新事务、回滚和提交结果不确定时的核对。
