@@ -76,9 +76,10 @@ init({Data, Ref}) ->
 handle_call({attach, RoleId, Deadline, Gate}, {Conn, _}, #{data := #{role_id := RoleId}} = State)
         when is_integer(Deadline), is_reference(Gate), is_pid(Conn), node(Conn) =:= node() ->
     case session_mgr:claim(RoleId, Conn, Deadline, Gate) of
-        {ok, Ref} = Result ->
+        {ok, Ref, ExpiresAt} ->
             NewState = confirm_start(State),
-            {reply, Result, NewState#{binding => {Conn, Ref, Gate}}};
+            Binding = #{conn => Conn, ref => Ref, gate => Gate, expires_at => ExpiresAt},
+            {reply, {ok, Ref}, NewState#{binding => Binding}};
         {error, 'SESSION_UNAVAILABLE'} = Error ->
             {stop, normal, Error, State};
         {error, _} = Error ->
@@ -87,8 +88,13 @@ handle_call({attach, RoleId, Deadline, Gate}, {Conn, _}, #{data := #{role_id := 
 handle_call({attach, _RoleId, _Deadline, _Gate}, _From, State) ->
     {reply, {error, 'ROLE_UNAVAILABLE'}, State};
 handle_call({query, RoleId, Ref}, {Conn, _},
-        #{binding := {Conn, Ref, _}, data := #{role_id := RoleId} = Data} = State) ->
-    {reply, {ok, Data}, State};
+        #{binding := #{conn := Conn, ref := Ref, expires_at := ExpiresAt},
+          data := #{role_id := RoleId} = Data} = State) ->
+    %% 管理器的定时消息可能还在排队，必须在角色实际执行请求时再判断。
+    case session:expired(erlang:monotonic_time(millisecond), ExpiresAt) of
+        true -> {reply, {error, 'INVALID_STATE'}, State};
+        false -> {reply, {ok, Data}, State}
+    end;
 handle_call({query, _, _}, _From, State) ->
     {reply, {error, 'INVALID_STATE'}, State};
 handle_call(get_info, _From, #{data := Data} = State) ->
@@ -109,9 +115,9 @@ handle_cast(_Message, State) ->
 
 handle_info({started, Ref}, #{pending := {Ref, _}} = State) ->
     {noreply, confirm_start(State)};
-handle_info({release, Ref}, #{binding := {_, Ref, _}} = State) ->
+handle_info({release, Ref}, #{binding := #{ref := Ref}} = State) ->
     {stop, normal, State};
-handle_info({cancel_binding, Gate}, #{binding := {_, _, Gate}} = State) ->
+handle_info({cancel_binding, Gate}, #{binding := #{gate := Gate}} = State) ->
     {stop, normal, State};
 handle_info({timeout, Timer, start_timeout}, #{pending := {_, Timer}} = State) ->
     {stop, normal, State};

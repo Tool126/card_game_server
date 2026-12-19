@@ -1,6 +1,6 @@
 # 从启动到第一条心跳，读懂卡牌游戏服务端
 
-**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出和顶号。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统、数据库和卡牌对局还没有接入。
+**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出、顶号和接收会话失效通知。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统、数据库和卡牌对局还没有接入。
 
 假设你要写游戏的启动界面。界面上有四行字，默认服务能让前两行亮起来。
 
@@ -45,7 +45,7 @@ curl --fail http://127.0.0.1:8080/health/ready
 node scripts/protocol_smoke.mjs ws://127.0.0.1:8080/ws
 ~~~
 
-`127.0.0.1` 表示本机，`8080` 是服务监听的端口号。前两条命令各发一次 HTTP 请求，分别打印 `live` 和 `ready`。最后一条运行仓库里的 [测试客户端](../scripts/protocol_smoke.mjs)，建立一条 WebSocket 连接，依次发 15 条消息，检查回包，最后主动断开。
+`127.0.0.1` 表示本机，`8080` 是服务监听的端口号。前两条命令各发一次 HTTP 请求，分别打印 `live` 和 `ready`。最后一条运行仓库里的 [测试客户端](../scripts/protocol_smoke.mjs)，建立一条 WebSocket 连接，依次发 16 条消息，检查回包，最后主动断开。
 
 下面摘自一次本地运行，左边是客户端给用例起的名字，右边是它收到的游戏包，用十六进制显示。
 
@@ -127,7 +127,7 @@ websocket_handle/2
 ~~~text
 客户端发 1101 → websocket_handle/2 → protocol → session_handler:handle/3 → session:login/2
 客户端发 2001 → websocket_handle/2 → protocol → role_handler:handle/3 → role:query/1
-管理器通知顶号 → websocket_info/2 → session:matches_binding/2 → 匹配后发送 1105 并关闭
+管理器通知失效或顶号 → websocket_info/2 → session:matches_binding/2 → 匹配后发送 1104 或 1105 并关闭
 ~~~
 
 `session_handler` 只导出 `handle/3`，由协议层直接调用。比如 WSS 登录凭据无效时，`session:login/2` 返回 `{error, 'INVALID_TICKET'}`。handler 原样返回这个元组，协议层统一封装成 `1002`，正文为 `#{cmd => 1101, code => 'INVALID_TICKET'}`。这次请求的编号保持不变。只有成功时才会收到 `1101` 和角色 ID。真正接收连接进程监控消息 `DOWN` 的是 `session_mgr`，它实现了 gen_server 的 `handle_info/2` 回调。
@@ -222,7 +222,7 @@ message Proto_1002 {
 | 1001 | 服务端发给客户端 | `Proto_1001.Response` | `#{server_time => 1700000000}` |
 | 1002 | 仅服务端发给客户端 | `Proto_1002.Response` | `#{cmd => 1003, code => 'UNKNOWN_COMMAND'}` |
 
-会话组使用同样的包头。`1101` 登录和 `1102` 登出都有 Request 和 Response。登录成功只带字段号 2 的 `role_id`。登出成功只发 14 字节包头。`1105` 只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
+会话组使用同样的包头。`1101` 登录和 `1102` 登出都有 Request 和 Response。登录成功只带字段号 2 的 `role_id`。登出成功只发 14 字节包头。`1104`（失效）和 `1105`（顶号）只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
 
 **同一个命令号怎么分清请求和回答？** 服务端收到客户端的 `1001`，按 `Proto_1001.Request` 解码。客户端收到服务端的 `1001`，按 `Proto_1001.Response` 解码。类型名称不会写入包头。两端都要遵守方向约定，同号消息无法仅凭包头判断发送者原本想编码哪种正文。
 
@@ -275,7 +275,7 @@ bin/card_game_server foreground
           → OTP 调用 card_game_server_sup:init(Config)
               → gateway:child_spec(Config)
           → role_mgr:start_link() 启动角色数据管理器
-          → session_mgr:start_link() 启动会话管理器
+          → session_mgr:start_link(Lifetime) 按配置的会话有效期启动会话管理器
           → role_sup:start_link() 启动角色监督进程
           → 再启动 Ranch 网关子树
               → 监听本机 8080 端口，等待客户端
@@ -333,6 +333,7 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
     listen_ip => {127, 0, 0, 1},
     listen_port => 8080,
     websocket_idle_timeout => 60000,
+    session_lifetime_ms => 86400000,
     websocket_max_message_size => 65536
 }}
 ~~~
@@ -344,6 +345,7 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 | `listen_ip` | 默认只在本机监听。手机里的 `127.0.0.1` 指向手机自己 | IPv4 或 IPv6 地址元组 |
 | `listen_port` | 客户端地址里的 `8080` 来自这里 | 整数 0～65535，0 让系统分配端口 |
 | `websocket_idle_timeout` | 长时间没有收到数据时，Cowboy 会结束空闲连接，默认约 60 秒 | 1000～86400000 毫秒 |
+| `session_lifetime_ms` | 从会话登记成功算起，默认 24 小时。心跳不会续期 | 1000～4294967295 毫秒 |
 | `websocket_max_message_size` | 默认一个游戏包最多 65536 字节 | 529～16777216 字节，含包头 |
 
 如果把端口填成 `65536`，`load/0` 会返回 `{error, {invalid_config, listen_port, 65536}}`。这是程序读配置时就能发现的错误。如果填了合法的 `8080`，但已有别的程序占用它，配置校验会通过，到监听端口时才会遇到 `eaddrinuse`。
@@ -356,9 +358,9 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 start_link(Config) ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
 
-init(Config) ->
+init(#{session_lifetime_ms := Lifetime} = Config) ->
     Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
-    Sessions = #{id => session_mgr, start => {session_mgr, start_link, []}},
+    Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime]}},
     RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
         type => supervisor, shutdown => infinity},
     Listener = gateway:child_spec(Config),
@@ -367,7 +369,7 @@ init(Config) ->
 ~~~
 
 1. `?MODULE` 在这里展开为 `card_game_server_sup`。第一个参数让监督进程用这个名字在本节点注册。后面可以通过名字找到它。
-2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init(Config)` 收到的 map。
+2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init/1` 收到的 map，模式匹配将其中的 `session_lifetime_ms` 取出，赋给 `Lifetime`。
 3. 列表中有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。
 4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，则内存记录丢失，后面三个也会重启。
 5. 顶层监督进程在 10 秒内最多允许 3 次重启。超过限制时监督进程会退出，避免持续重启。
@@ -517,7 +519,7 @@ websocket_handle({binary, Data}, State) ->
 
 这里 `Data` 是那 14 个字节，`State` 是 `websocket_init/1` 返回的连接状态。心跳走第一个分支，把回包和下一次要用的连接状态一起交给 Cowboy。第二个分支用于会话操作结果不确定的情况。Cowboy 先发错误包，再关闭连接。
 
-同一文件里的 `websocket_info/2` 处理的是发到连接进程邮箱的 Erlang 消息。收到顶号通知时，它调用 `session:matches_binding/2` 核对引用，匹配时发送推送并关闭连接。过期通知和无关消息都被忽略。
+同一文件里的 `websocket_info/2` 处理的是发到连接进程邮箱的 Erlang 消息。收到失效或顶号通知时，它调用 `session:matches_binding/2` 核对引用，匹配时发送推送并关闭连接。属于旧绑定的通知和无关消息都被忽略。
 
 ### 第三步，用模式匹配拆包
 
@@ -669,7 +671,7 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | 完整心跳，但请求 ID 填 0 | `dispatch/4` | `INVALID_REQUEST_ID = 3` | 0 |
 | 命令号 65535，655 组没有注册 | `group/1` | `UNKNOWN_MODULE = 6` | 原值 |
 | 命令号 1003，组存在但命令没注册 | `protocol_codec:decode_request/3` | `UNKNOWN_COMMAND = 4` | 原值 |
-| 客户端发送仅供服务端发送的 1002 | `protocol_codec:decode_request/3` | `INVALID_DIRECTION = 5` | 原值 |
+| 客户端发送仅供服务端发送的 1002、1104 或 1105 | `protocol_codec:decode_request/3` | `INVALID_DIRECTION = 5` | 原值 |
 | 心跳正文只带 `08`，缺少后面的字段值 | `decode_msg/2` | `MALFORMED_MESSAGE = 2` | 原值 |
 | 连接未登录就发送 1102 | `session:logout/1` | `INVALID_STATE = 7` | 原值 |
 | WSS 登录凭据无效 | `session` 内部的 `verify/1` | `INVALID_TICKET = 8` | 原值 |
@@ -689,7 +691,9 @@ Body = proto_10_pb:encode_msg(#{server_time => 1700000000}, 'Proto_1001.Response
 | HTTP 400，提示 `Expected WebSocket subprotocol card-game.v2` | 升级 WebSocket 之前 | 客户端创建连接时有没有声明子协议 |
 | WebSocket 关闭码 1003 | 已连接，发了文本消息 | 有没有把十六进制字符串先转换成字节 |
 | WebSocket 关闭码 1009 | 消息超过配置上限 | 整条二进制消息是否大于默认 65536 字节 |
-| WebSocket 关闭码 1011 | 会话结果不确定 | 清除本地登录状态，重连并重新登录 |
+| WebSocket 关闭码 1011 | 会话结果不确定或角色进程退出 | 清除本地登录状态，重连并重新登录 |
+| WebSocket 关闭码 4001 | 另一条连接登录了该角色 | 提示在其他设备登录，避免两端自动反复顶号 |
+| WebSocket 关闭码 4002 | 本次登录已到期 | 清除本地登录状态，重连并重新登录 |
 
 HTTP 状态码、WebSocket 关闭码、游戏命令号和 Protobuf 中的错误码分别属于不同层。先确认自己看到的是哪一种数字，就知道先看哪段代码。
 
@@ -805,13 +809,13 @@ session:login/2
   → role_sup:start_for_login(101) 启动或复用角色进程 P
   → session_mgr:bind(101, P)      连接向 P 发起绑定
   → role:handle_call/3            P 确认自己管理 101
-  → session_mgr:claim/4           P 请求管理器登记，收到新的绑定引用
+  → session_mgr:claim/4           P 请求管理器登记，收到绑定引用和绝对截止时间
   → 返回 1101                     客户端读到 role_id = 101
 ~~~
 
-A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可以用请求编号 42。A 的连接状态里记着角色进程 P，B 的连接状态里记着另一个 PID。各自的 `role_handler:handle/3` 调用 `role:query/1`，由角色进程核对发起调用的连接 PID、角色 ID 和绑定引用。A 收到 `Player101`，B 收到 `Player102`。普通查询不用排队经过全服共用的 `session_mgr`。
+A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可以用请求编号 42。A 的连接状态里记着角色进程 P，B 的连接状态里记着另一个 PID。各自的 `role_handler:handle/3` 调用 `role:query/1`，由角色进程核对发起调用的连接 PID、角色 ID、绑定引用和会话有效期。A 收到 `Player101`，B 收到 `Player102`。普通查询不用排队经过全服共用的 `session_mgr`。
 
-脚本最后让 B 和 C 同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。两条连接都能收到登录成功，随后先完成绑定的连接会收到顶号通知，只有最后一条仍然在线。
+脚本还会让 B 和 C 同时首次登录角色 103。`role_mgr` 一次只处理一条消息，因此只有第一条会初始化数据。两条连接都能收到登录成功，随后先完成绑定的连接会收到顶号通知，只有最后一条仍然在线。
 
 假设 A 已登录账号 101，B 也想登录这个账号。
 
@@ -826,7 +830,18 @@ A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可�
 - B 先取消，管理器后来取到请求也不会替换 A。若角色尚未响应，B 收到错误码 15。若请求已进入会话登记阶段，B 收到错误码 10。两种情况均可在同一连接重试。
 - 管理器先提交，A 可能已经收到顶号通知。这时 B 等不到结果会收到错误码 11，连接按 1011 关闭。管理器通过进程监控清理 B 的登记。登出超时也按 11 处理。
 
-当前断线后立即清理会话并通知角色进程退出。如果是角色进程先崩溃，管理器收到该角色的 `DOWN`，向当前连接发送 `{role_down, Ref}`。网关核对引用后以 `1011` 关闭，其他角色不受影响。重新连接时需要再次登录。
+当前断线会立即清理会话并通知角色进程退出。重新连接时需要再次登录。
+
+#### 一直发心跳，为什么还会收到 1104
+
+假设 A 上午 9 点登录，每隔 20 秒发送一次心跳。只要网络正常，Cowboy 就不会因默认的 60 秒空闲超时而断开连接。不过这次登录默认只在 24 小时内有效，第二天上午 9 点仍会到期。服务端实际用单调时钟计算这段时长，调整系统日期不会改变截止点。
+
+1. [session_mgr](../apps/card_game_server/src/mod/session/session_mgr.erl) 登记时算出 `ExpiresAt`，用它启动绝对定时器，并把同一个截止时间交给 [role](../apps/card_game_server/src/mod/role/role.erl)。
+2. 到期时，管理器收到 `{timeout, Timer, {expire, 101, RefA}}`。它核对角色 ID、绑定引用、定时器引用和时间。若 B 已接管角色，旧消息直接忽略。即使管理器很忙，A 的 `2001` 在截止时刻才轮到角色进程执行，也会被拒绝。
+3. 管理器撤销绑定、取消定时器和监控，发 `{release, RefA}` 给角色，发 `{session_expired, RefA}` 给连接。连接核对引用后推送 `1104 / EXPIRED`，再用 `4002` 关闭。即使 A 已断网，服务端也会完成清理。
+4. 如果角色进程提前退出，管理器会收到它的 `DOWN`，撤权后通知连接 `{role_down, RefA}`。客户端看到的是 `1104 / ROLE_DOWN`，随后以 `1011` 关闭。其他角色不受影响。
+
+运行 `rebar3 ct` 时，测试服务把有效期缩短为 5 秒。[客户端脚本](../scripts/session_smoke.mjs) 最后让 101 和 102 同时在线，测试进程结束 101 的角色进程。102 仍能查询资料，直到自己的会话到期。102 在新连接上重新登录，读到的角色资料仍与到期前一致。
 
 ### 实验五，分清角色记录和角色进程
 
@@ -869,4 +884,4 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 2. **想知道某个协议为什么没有进入业务函数，先看哪里？** 先看有没有握手成功、是否收到 `1002`。如果原因为 `UNKNOWN_COMMAND`，先查 `.proto` 是否定义并编译了该命令，再查对应组的 `handle/3` 有没有匹配这条命令。如果原因为 `MALFORMED_MESSAGE`，查客户端发出的正文和 `.proto` 定义是否一致。
 3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 路由，在 `network.erl` 实现对应业务函数，同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
 
-当前可以用合成账号完成首次登录自动建角、绑定角色进程、查询、接管和登出。**下一步是会话有效期和失效通知。** 详见[实施计划](implementation-plan.md)。
+当前可以用合成账号完成首次登录自动建角、绑定角色进程、查询、接管、登出和会话失效通知。**下一步是断线恢复。** 详见[实施计划](implementation-plan.md)。

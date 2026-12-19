@@ -1,7 +1,7 @@
 %% 连接持有自己的会话状态，角色 ID 与连接的绑定由 session_mgr 统一管理。
 -module(session).
 
--export([connected/1, login/2, logout/1, matches_binding/2, disconnect/1]).
+-export([connected/1, login/2, logout/1, expired/2, matches_binding/2, disconnect/1]).
 
 -define(VERIFY_TIMEOUT, 2000).
 
@@ -51,6 +51,11 @@ logout(#{phase := authenticated, binding_ref := Ref} = State) ->
     end;
 logout(_State) ->
     {error, 'INVALID_STATE'}.
+
+%% 管理器和角色在同一节点上使用单调时钟，截止时刻起不再允许操作。
+-spec expired(integer(), integer()) -> boolean().
+expired(Now, ExpiresAt) ->
+    Now >= ExpiresAt.
 
 %% 仅核对当前连接上的通知。执行登出等操作时仍由管理器核验所有权。
 -spec matches_binding(reference(), map()) -> boolean().

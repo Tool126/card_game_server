@@ -25,6 +25,18 @@ message Proto_1102 {
   }
 }
 
+// 1104 会话失效，推送后关闭连接，客户端需要重新登录
+message Proto_1104 {
+  message Push {
+    enum Reason {
+      REASON_UNSPECIFIED = 0;
+      EXPIRED = 1;
+      ROLE_DOWN = 2;
+    }
+    Reason reason = 1;
+  }
+}
+
 // 1105 账号在其他连接登录，推送后关闭旧连接
 message Proto_1105 {
   message Push {

@@ -2,7 +2,7 @@
 -module(session_mgr).
 -behaviour(gen_server).
 
--export([start_link/0, bind/2, claim/4, logout/1, disconnect/1, ready/0]).
+-export([start_link/1, bind/2, claim/4, logout/1, disconnect/1, ready/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(CALL_TIMEOUT, 1000).
@@ -11,10 +11,8 @@
 -define(COMMITTED, 2).
 -define(CANCELLED, 3).
 
--record(binding, {conn, ref, role, role_mon}).
-
-start_link() ->
-    gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+start_link(Lifetime) ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE, Lifetime, []).
 
 %% 在连接进程执行。排队、角色确认和管理器登记共享一个截止时间。
 -spec bind(role_mgr:role_id(), pid()) -> {ok, reference()} | {error, common_pb:'ErrorCode'() | bad_request}.
@@ -38,7 +36,7 @@ bind(_, _) ->
 
 %% 仅由角色进程调用。管理器从 From 取得角色 PID，连接 PID 来自角色收到的调用。
 -spec claim(role_mgr:role_id(), pid(), integer(), reference()) ->
-    {ok, reference()} | {error, common_pb:'ErrorCode'() | bad_request}.
+    {ok, reference(), integer()} | {error, common_pb:'ErrorCode'() | bad_request}.
 claim(RoleId, Conn, Deadline, Gate) ->
     case transition(Gate, ?PENDING, ?CLAIMING) of
         ok ->
@@ -93,8 +91,8 @@ disconnect(Ref) ->
     gen_server:cast(?MODULE, {disconnect, self(), Ref}).
 
 %% 每份绑定有两个监控引用。连接监控引用同时作为本次绑定标识。
-init([]) ->
-    {ok, #{bindings => #{}, monitors => #{}}}.
+init(Lifetime) when is_integer(Lifetime), Lifetime > 0 ->
+    {ok, #{lifetime_ms => Lifetime, bindings => #{}, monitors => #{}}}.
 
 handle_call(ready, _From, State) ->
     {reply, ok, State};
@@ -107,21 +105,21 @@ handle_call({claim, RoleId, Conn, Deadline, Gate}, {RolePid, _}, State)
         {role, init, 1} ?= proc_lib:translate_initial_call(RolePid),
         true ?= erlang:monotonic_time(millisecond) < Deadline,
         ok ?= transition(Gate, ?CLAIMING, ?COMMITTED),
-        {Ref, NewState} = register_binding(RoleId, Conn, RolePid, State),
-        {reply, {ok, Ref}, NewState}
+        {Ref, ExpiresAt, NewState} = register_binding(RoleId, Conn, RolePid, State),
+        {reply, {ok, Ref, ExpiresAt}, NewState}
     else
         false -> {reply, {error, 'AUTH_UNAVAILABLE'}, State};
         ?CANCELLED -> {reply, {error, 'AUTH_UNAVAILABLE'}, State};
         _ -> {reply, {error, bad_request}, State}
     end;
 handle_call({logout, Ref}, {Pid, _}, State) when is_reference(Ref) ->
-    {Result, NewState} = release(Pid, Ref, State),
+    {Result, NewState} = release(Pid, Ref, logout, State),
     {reply, Result, NewState};
 handle_call(_Request, _From, State) ->
     {reply, {error, bad_request}, State}.
 
 handle_cast({disconnect, Pid, Ref}, State) ->
-    {_, NewState} = release(Pid, Ref, State),
+    {_, NewState} = release(Pid, Ref, disconnect, State),
     {noreply, NewState};
 handle_cast(_Message, State) ->
     {noreply, State}.
@@ -130,46 +128,84 @@ handle_info({'DOWN', Mon, process, Pid, _}, #{bindings := Bindings, monitors := 
     case maps:find(Mon, Mons) of
         {ok, RoleId} ->
             case maps:get(RoleId, Bindings) of
-                #binding{role = Pid, role_mon = Mon, conn = Conn, ref = Ref} = Binding ->
-                    Conn ! {role_down, Ref},
-                    {noreply, remove_binding(RoleId, Binding, State)};
-                _ ->
-                    {_, NewState} = release(Pid, Mon, State),
-                    {noreply, NewState}
+                #{role := Pid, role_mon := Mon} = Binding ->
+                    {noreply, revoke(RoleId, Binding, role_down, State)};
+                #{conn := Pid, ref := Mon} = Binding ->
+                    {noreply, revoke(RoleId, Binding, disconnect, State)};
+                _ -> {noreply, State}
             end;
         error ->
             {noreply, State}
     end;
+handle_info({timeout, Timer, {expire, RoleId, Ref}}, #{bindings := Bindings} = State) ->
+    %% 取消定时器时消息可能已在邮箱中，必须同时匹配本次绑定和计时引用。
+    maybe
+        {ok, #{ref := Ref, timer := Timer} = Binding} ?= maps:find(RoleId, Bindings),
+        true ?= expired(Binding),
+        {noreply, revoke(RoleId, Binding, session_expired, State)}
+    else
+        _ -> {noreply, State}
+    end;
 handle_info(_Message, State) ->
     {noreply, State}.
 
-register_binding(RoleId, Conn, RolePid, #{bindings := Old} = State) ->
-    #{bindings := Bindings, monitors := Mons} = case maps:find(RoleId, Old) of
-        {ok, #binding{conn = OldConn, ref = OldRef, role = OldRole} = Previous} ->
-            %% 旧角色退出的 DOWN 可能晚于同 ID 的新进程登记。
-            case OldRole =:= RolePid of
-                true -> OldConn ! {session_replaced, OldRef};
-                false -> OldConn ! {role_down, OldRef}
-            end,
-            remove_binding(RoleId, Previous, State);
+register_binding(RoleId, Conn, RolePid, #{lifetime_ms := Lifetime, bindings := Old} = State) ->
+    Clean = case maps:find(RoleId, Old) of
+        {ok, Previous} ->
+            Reason = replacement_reason(Previous, RolePid),
+            revoke(RoleId, Previous, Reason, State);
         error -> State
     end,
+    #{bindings := Bindings, monitors := Mons} = Clean,
     Ref = monitor(process, Conn),
     RoleMon = monitor(process, RolePid),
-    Binding = #binding{conn = Conn, ref = Ref, role = RolePid, role_mon = RoleMon},
-    {Ref, #{bindings => Bindings#{RoleId => Binding}, monitors => Mons#{Ref => RoleId, RoleMon => RoleId}}}.
+    ExpiresAt = erlang:monotonic_time(millisecond) + Lifetime,
+    Timer = erlang:start_timer(ExpiresAt, self(), {expire, RoleId, Ref}, [{abs, true}]),
+    Binding = #{conn => Conn, ref => Ref, role => RolePid, role_mon => RoleMon,
+                expires_at => ExpiresAt, timer => Timer},
+    NewState = Clean#{bindings := Bindings#{RoleId => Binding},
+                      monitors := Mons#{Ref => RoleId, RoleMon => RoleId}},
+    {Ref, ExpiresAt, NewState}.
 
-release(Pid, Ref, #{bindings := Bindings, monitors := Mons} = State) ->
+%% 旧角色的 DOWN 或旧会话的定时消息可能晚于同 ID 的新登录。
+replacement_reason(#{role := RolePid} = Binding, RolePid) ->
+    case expired(Binding) of
+        true -> session_expired;
+        false -> session_replaced
+    end;
+replacement_reason(_, _) ->
+    role_down.
+
+expired(#{expires_at := ExpiresAt}) ->
+    session:expired(erlang:monotonic_time(millisecond), ExpiresAt).
+
+release(Pid, Ref, Reason, #{bindings := Bindings, monitors := Mons} = State) ->
     maybe
         {ok, RoleId} ?= maps:find(Ref, Mons),
-        #binding{conn = Pid, ref = Ref, role = RolePid} = Binding ?= maps:get(RoleId, Bindings),
-        RolePid ! {release, Ref},
-        {ok, remove_binding(RoleId, Binding, State)}
+        #{conn := Pid, ref := Ref} = Binding ?= maps:get(RoleId, Bindings),
+        case Reason =:= logout andalso expired(Binding) of
+            true -> {stale, revoke(RoleId, Binding, session_expired, State)};
+            false -> {ok, revoke(RoleId, Binding, Reason, State)}
+        end
     else
         _ -> {stale, State}
     end.
 
-remove_binding(RoleId, #binding{ref = Ref, role_mon = RoleMon}, #{bindings := Bindings, monitors := Mons}) ->
+%% 先撤销登记、计时器和监控，再异步释放角色、通知连接，不依赖客户端收到推送。
+revoke(RoleId, #{ref := Ref, role_mon := RoleMon, timer := Timer, conn := Conn, role := Role},
+        Reason, #{bindings := Bindings, monitors := Mons} = State) ->
+    NewState = State#{bindings := maps:remove(RoleId, Bindings),
+                      monitors := maps:without([Ref, RoleMon], Mons)},
+    erlang:cancel_timer(Timer),
     demonitor(Ref, [flush]),
     demonitor(RoleMon, [flush]),
-    #{bindings => maps:remove(RoleId, Bindings), monitors => maps:without([Ref, RoleMon], Mons)}.
+    case Reason of
+        session_replaced -> Conn ! {session_replaced, Ref};
+        role_down -> Conn ! {role_down, Ref};
+        session_expired ->
+            Role ! {release, Ref},
+            Conn ! {session_expired, Ref};
+        logout -> Role ! {release, Ref};
+        disconnect -> Role ! {release, Ref}
+    end,
+    NewState.

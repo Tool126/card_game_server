@@ -10,6 +10,7 @@ session_wire_test() ->
     ?assertMatch({_, Wss}, send(1001, <<>>, Wss)),
     ?assertEqual({packet(1002, <<8, 177, 9, 16, 6>>), Wss}, send(1201, <<>>, Wss)),
     ?assertEqual({packet(1002, <<8, 206, 8, 16, 7>>), Wss}, send(1102, <<>>, Wss)),
+    ?assertEqual({packet(1002, <<8, 208, 8, 16, 5>>), Wss}, send(1104, <<8>>, Wss)),
     ?assertEqual({packet(1002, <<8, 209, 8, 16, 5>>), Wss}, send(1105, <<8>>, Wss)),
     ?assertEqual({packet(1002, <<8, 205, 8, 16, 2>>), Wss}, send(1101, <<10>>, Wss)),
     ?assertEqual({packet(1002, <<8, 205, 8, 16, 9>>), Ws}, send(1101, <<10, 1, 1>>, Ws)),
@@ -37,7 +38,7 @@ role_id_response_test() ->
 direct_login_test() ->
     {ok, Roles} = role_mgr:start_link(),
     {ok, Sup} = role_sup:start_link(),
-    {ok, Sessions} = session_mgr:start_link(),
+    {ok, Sessions} = session_mgr:start_link(60000),
     State = connected(wss),
     Ticket = <<10, 1, 1>>,
     try
@@ -95,7 +96,7 @@ role_unavailable_preserves_binding_test() ->
 role_timeout_retry_test() ->
     {ok, Roles} = role_mgr:start_link(),
     {ok, Sup} = role_sup:start_link(),
-    {ok, Sessions} = session_mgr:start_link(),
+    {ok, Sessions} = session_mgr:start_link(60000),
     State = connected(wss),
     try
         with_verifier(fun(_) -> {ok, 101} end, fun() ->
@@ -106,7 +107,7 @@ role_timeout_retry_test() ->
                 sys:resume(Roles)
             end,
             ?assertEqual(#{}, sys:get_state(Roles)),
-            ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Sessions)),
+            ?assertEqual(#{lifetime_ms => 60000, bindings => #{}, monitors => #{}}, sys:get_state(Sessions)),
             {ok, 101, Auth} = session:login(<<1>>, State),
             ?assertMatch({ok, #{role_id := 101}}, role_mgr:load(101)),
             ?assertEqual({ok, State}, session:logout(Auth))
@@ -120,7 +121,7 @@ role_timeout_retry_test() ->
 session_lifecycle_test() ->
     {ok, Roles} = role_mgr:start_link(),
     {ok, Sup} = role_sup:start_link(),
-    {ok, Manager} = session_mgr:start_link(),
+    {ok, Manager} = session_mgr:start_link(60000),
     Previous = application:get_env(card_game_server, ticket_verifier),
     Verify = fun
         (<<1>>) -> {ok, 1};
@@ -145,7 +146,7 @@ session_lifecycle_test() ->
         ?assertNotEqual(Ref, maps:get(binding_ref, Next)),
         ?assertEqual({[], Next}, websocket_handler:websocket_info({session_replaced, Ref}, Next)),
         ok = websocket_handler:terminate(normal, undefined, Next),
-        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Manager))
+        ?assertEqual(#{lifetime_ms => 60000, bindings => #{}, monitors => #{}}, sys:get_state(Manager))
     after
         case Previous of
             undefined -> application:unset_env(card_game_server, ticket_verifier);
@@ -224,7 +225,7 @@ committed_login_timeout_test() ->
     {ok, Sup} = role_sup:start_link(),
     State = connected(wss),
     Manager = spawn_link(fun() ->
-        {ok, Initial} = session_mgr:init([]),
+        {ok, Initial} = session_mgr:init(60000),
         receive
             {'$gen_call', From, Request} ->
                 {reply, Ref, _} = session_mgr:handle_call(Request, From, Initial),
@@ -258,7 +259,7 @@ logout_timeout_test() ->
         after
             sys:resume(Manager)
         end,
-        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Manager))
+        ?assertEqual(#{lifetime_ms => 60000, bindings => #{}, monitors => #{}}, sys:get_state(Manager))
     end).
 
 missing_manager_test() ->
@@ -290,8 +291,11 @@ with_verifier(Fun, Test) ->
     end.
 
 with_online(Test) ->
+    with_online(60000, Test).
+
+with_online(Lifetime, Test) ->
     {ok, Roles} = role_mgr:start_link(),
-    {ok, Sessions} = session_mgr:start_link(),
+    {ok, Sessions} = session_mgr:start_link(Lifetime),
     {ok, Sup} = role_sup:start_link(),
     try
         with_verifier(fun(<<Id>>) -> {ok, Id} end, fun() ->
@@ -353,15 +357,57 @@ role_query_timeout_and_failed_takeover_test() ->
         ?assertEqual({ok, State}, session:logout(Auth))
     end).
 
+expiry_boundary_test() ->
+    ?assertNot(session:expired(-101, -100)),
+    ?assert(session:expired(-100, -100)),
+    ?assert(session:expired(-99, -100)).
+
+%% 暂挂管理器，直到真实截止时间。角色不能依赖管理器先收到定时消息。
+delayed_expiry_test() ->
+    with_online(1000, fun(State, #{role_pid := Pid, binding_ref := Ref} = Auth) ->
+        Mon = monitor(process, Pid),
+        #{bindings := #{101 := #{expires_at := ExpiresAt, timer := Timer}}} = sys:get_state(session_mgr),
+        ?assertMatch({ok, #{role_id := 101}}, role:query(Auth)),
+        ?assertMatch({_, Auth}, send(1001, <<>>, Auth)),
+        ?assertMatch(#{bindings := #{101 := #{expires_at := ExpiresAt, timer := Timer}}},
+            sys:get_state(session_mgr)),
+        ok = sys:suspend(session_mgr),
+        try
+            Wait = erlang:start_timer(ExpiresAt, self(), deadline, [{abs, true}]),
+            receive {timeout, Wait, deadline} -> ok after 2000 -> error(no_deadline) end,
+            ?assertEqual({packet(1002, <<8, 209, 15, 16, 7>>), Auth}, send(2001, <<>>, Auth)),
+            ?assert(is_process_alive(Pid))
+        after
+            sys:resume(session_mgr)
+        end,
+        Notice = receive {session_expired, Ref} = Msg -> Msg after 1000 -> error(no_expiry) end,
+        receive {'DOWN', Mon, process, Pid, normal} -> ok after 1000 -> error(role_alive) end,
+        Push = <<12:32/little, 1104:16/little, 0:64/little, 8, 1>>,
+        ?assertMatch({[{binary, Push}, {close, 4002, _}], Auth}, websocket_handler:websocket_info(Notice, Auth)),
+        ?assertEqual({error, 'INVALID_STATE'}, session:logout(Auth)),
+        {ok, 101, Next} = session:login(<<101>>, State),
+        ?assertEqual({[], Next}, websocket_handler:websocket_info(Notice, Next)),
+        ?assertMatch({ok, #{role_id := 101}}, role:query(Next)),
+        ?assertEqual({ok, State}, session:logout(Next))
+    end).
+
 role_crash_test() ->
     with_online(fun(State, #{role_pid := Pid, binding_ref := Ref} = Old) ->
+        #{bindings := #{101 := #{role_mon := OldMon, timer := Timer}}} = sys:get_state(session_mgr),
         exit(Pid, kill),
         Notice = receive {role_down, Ref} = Msg -> Msg after 1000 -> error(no_close) end,
-        ?assertMatch({[{close, 1011, _}], Old}, websocket_handler:websocket_info(Notice, Old)),
-        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(session_mgr)),
+        Push = <<12:32/little, 1104:16/little, 0:64/little, 8, 2>>,
+        ?assertMatch({[{binary, Push}, {close, 1011, _}], Old}, websocket_handler:websocket_info(Notice, Old)),
+        ?assertEqual({error, 'ROLE_UNAVAILABLE'}, role:query(Old)),
+        ?assertEqual(false, erlang:read_timer(Timer)),
+        ?assertEqual(#{lifetime_ms => 60000, bindings => #{}, monitors => #{}}, sys:get_state(session_mgr)),
         {ok, 101, Auth} = session:login(<<101>>, State),
         ?assertNotEqual(Pid, maps:get(role_pid, Auth)),
+        session_mgr ! {'DOWN', OldMon, process, Pid, killed},
+        session_mgr ! {timeout, Timer, {expire, 101, Ref}},
+        ?assert(session_mgr:ready()),
         ?assertEqual({[], Auth}, websocket_handler:websocket_info(Notice, Auth)),
+        ?assertMatch({ok, #{role_id := 101}}, role:query(Auth)),
         ?assertEqual({ok, State}, session:logout(Auth))
     end).
 

@@ -1,6 +1,6 @@
 # 阶段 3 执行计划 · 从连接到玩家会话
 
-**批次 1～7 已实现，下一步是[批次 8 会话失效与通知](#批次-8-会话失效与通知)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
+**批次 1～8 已实现，下一步是[批次 9 断线恢复](#批次-9-断线恢复)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
 
 ### 已完成的可靠性修复
 
@@ -13,6 +13,7 @@
 | 角色 | 未确认启动的进程限时回收，停止前核对目标和截止时间。就绪检查覆盖三个服务。 | `role_tests`、`session_SUITE` |
 | 角色绑定 | 登录复用或启动角色，按连接 PID 和绑定引用确认所有权，独立监控连接和角色。 | `session_tests`、`session_mgr_tests`、`session_SUITE` |
 | 查询自己的角色 | 2001 通过已绑定的角色进程读取，覆盖超时、顶号和不同玩家的并发查询。 | `protocol_tests`、`session_smoke.mjs` |
+| 会话失效 | 到期和角色退出先撤权，随后推送 1104 并关闭。角色执行时独立核对期限。 | `session_tests`、`session_mgr_tests`、`session_SUITE`、`session_smoke.mjs` |
 
 ## 1. 当前进度和目标
 
@@ -76,6 +77,7 @@ card_game_server_sup
 ~~~text
 新连接 connected ──1101 登录──▶ authenticated，首次建角并绑定角色进程
    authenticated ──1102 登出──▶ connected，释放绑定与角色进程
+   authenticated ──到期或角色退出──▶ 撤权，尽力推送 1104 后关闭连接
 意外断开 ──▶ 原连接进程结束，session_mgr 立即清理绑定与角色进程
 ~~~
 
@@ -92,7 +94,7 @@ card_game_server_sup
 | 1102 | 登出，authenticated | 空 → 成功，连接退回 connected | 批次 2 |
 | 1105 | 重复登录通知，仅服务端 | Push，原因 REPLACED，旧连接随后关闭 | 批次 3 |
 | 2001 | 查询自己，仅有效的 authenticated 连接 | 空 → role_id、name、level、exp、created_at | 已实现，批次 7 |
-| 1104 | 会话失效，仅服务端 | Push，失效原因 | 计划批次 8 |
+| 1104 | 会话失效，仅服务端 | Push，EXPIRED 或 ROLE_DOWN | 已实现，批次 8 |
 | 1103 | 恢复，仅新建的 connected WSS 连接 | 恢复凭据 → role_id、新恢复凭据 | 计划批次 9 |
 
 - 包头、方向、解码异常仍走 1002。已在 [common.proto](../apps/card_game_server/proto/common.proto) 的 0～6 后追加 `INVALID_STATE = 7`，用于请求所处阶段非法。未知功能、错误方向和损坏正文仍按原顺序判断。组内 handler 按完整 Cmd 选择业务函数。由 `session:login/2`、`session:logout/1` 等业务入口检查允许阶段，缺失身份时拒绝执行。
@@ -102,7 +104,7 @@ card_game_server_sup
 
 ## 4. 分批实施与验收
 
-批次 1～7 记录已完成的工作。批次 8～10 按顺序实施，每批同步测试、协议样例和相关文档。批次 10 通过后进入阶段 4。
+批次 1～8 记录已完成的工作。批次 9～10 按顺序实施，每批同步测试、协议样例和相关文档。批次 10 通过后进入阶段 4。
 
 ### 批次 1 连接状态与校验入口
 
@@ -172,8 +174,8 @@ card_game_server_sup
 
 ### 批次 8 会话失效与通知
 
-1. 由 `session_mgr` 统一处理主动登出、顶号、角色退出和会话到期，先撤权再通知。会话设置绝对截止时间，业务操作执行时也核对期限。具体有效时长在本批结合运行配置确定，独立于 Cowboy 空闲超时和批次 9 的重连窗口。
-2. 在 `proto_11.proto` 新增 `Proto_1104.Push`，区分会话到期和角色进程退出。由 `websocket_info/2` 核对绑定，匹配时发送 RequestId 为 0 的推送并关闭。顶号继续用 `1105`，主动登出只回复 `1102`。推送送达与否不影响撤权。
+1. 由 `session_mgr` 统一处理主动登出、顶号、角色退出和会话到期，先撤权再通知。会话设置绝对截止时间，业务操作执行时也核对期限。配置 `session_lifetime_ms` 默认 86400000 毫秒，从登记成功起计 24 小时，心跳不续期。它独立于 Cowboy 空闲超时和批次 9 的重连窗口。
+2. 在 `proto_11.proto` 新增 `Proto_1104.Push`，会话到期用 `EXPIRED = 1`（关闭码 4002），角色进程退出用 `ROLE_DOWN = 2`（关闭码 1011）。由 `websocket_info/2` 核对绑定，匹配时发送 RequestId 为 0 的推送并关闭。顶号继续用 `1105`，主动登出只回复 `1102`。推送送达与否不影响撤权。
 3. 使用单调时钟判断是否到期。过期定时消息须与本次会话及计时引用匹配。覆盖到期前、恰好到期和到期后，模拟定时消息晚到，以及旧角色退出与新登录交错。
 
 **验收**角色 101 崩溃或到期后无法继续查询，102 正常。旧通知不会关闭新连接。客户端反向发送 `1104` 返回 `INVALID_DIRECTION`。测试覆盖未能发出推送时的清理。
@@ -218,6 +220,6 @@ rebar3 as prod release
 scripts/test_transport.sh
 ~~~
 
-专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103、1104 仍预留，1106 已移除，均返回 `UNKNOWN_COMMAND`。
+专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103 仍预留，1106 已移除，两者返回 `UNKNOWN_COMMAND`。客户端以非零请求编号发送 1104、1105 返回 `INVALID_DIRECTION`。
 
 每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。尚未引入数据库迁移。若进入阶段 4，先用同一套契约测试验证 MySQL 版本，再单独验收并发建角、事务失败、重启读取和写入结果不确定时的重试。

@@ -37,23 +37,24 @@ websocket_handle({text, _Text}, State) ->
 websocket_handle(_ControlFrame, State) ->
     {[], State}.
 
-%% 管理器已撤销旧绑定。只向仍持有该引用的连接发送顶号通知。
+%% 管理器已撤销旧绑定。迟到的通知不能关闭同一连接上后来建立的会话。
 websocket_info({session_replaced, Ref}, State) ->
-    case session:matches_binding(Ref, State) of
-        true ->
-            Push = protocol:push(1105, #{reason => 'REPLACED'}),
-            {[{binary, Push}, {close, 4001, <<"Session replaced">>}], State};
-        false ->
-            {[], State}
-    end;
-%% 角色进程退出后，旧通知不得关闭同一连接上后来建立的会话。
+    push_and_close(Ref, 1105, 'REPLACED', {close, 4001, <<"Session replaced">>}, State);
+websocket_info({session_expired, Ref}, State) ->
+    push_and_close(Ref, 1104, 'EXPIRED', {close, 4002, <<"Session expired">>}, State);
 websocket_info({role_down, Ref}, State) ->
-    case session:matches_binding(Ref, State) of
-        true -> {[{close, 1011, <<"Role unavailable">>}], State};
-        false -> {[], State}
-    end;
+    push_and_close(Ref, 1104, 'ROLE_DOWN', {close, 1011, <<"Role unavailable">>}, State);
 websocket_info(_Message, State) ->
     {[], State}.
+
+push_and_close(Ref, Cmd, Reason, Close, State) ->
+    case session:matches_binding(Ref, State) of
+        true ->
+            Push = protocol:push(Cmd, #{reason => Reason}),
+            {[{binary, Push}, Close], State};
+        false ->
+            {[], State}
+    end.
 
 terminate(_Reason, _Req, State) ->
     session:disconnect(State).

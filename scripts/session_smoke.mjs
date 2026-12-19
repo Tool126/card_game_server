@@ -8,7 +8,7 @@ const sockets = [];
 const deadline = setTimeout(() => {
     console.error("Session smoke test timed out");
     process.exit(1);
-}, 10000);
+}, 15000);
 
 async function connect() {
     const socket = new WebSocket(address, "card-game.v2");
@@ -31,6 +31,8 @@ const successC = "0c0000004d042a000000000000001067";
 const logout = "0a0000004e042a00000000000000";
 const loggedOut = "0a0000004e042a00000000000000";
 const replaced = "0c000000510400000000000000000801";
+const expired = "0c000000500400000000000000000801";
+const roleDown = "0c000000500400000000000000000802";
 
 const query = "0a000000d1072a00000000000000";
 const noSession = "0f000000ea032a0000000000000008d10f1007";
@@ -44,6 +46,13 @@ async function exchange(socket, hex) {
 
 async function request(socket, hex, expected) {
     assert.equal((await exchange(socket, hex)).toString("hex"), expected);
+}
+
+async function expectInvalidation(socket, expected, closeCode) {
+    const closed = once(socket, "close");
+    const [push] = await once(socket, "message");
+    assert.equal(Buffer.from(push.data).toString("hex"), expected);
+    assert.equal((await closed)[0].code, closeCode);
 }
 
 // Test IDs 101..103 fit in one byte. exp = 0 is omitted by proto3.
@@ -111,6 +120,20 @@ try {
     await request(winner, logout, loggedOut);
     await request(winner, query, noSession);
     console.log("WSS first login, repeat login, role query, role isolation, takeover, old socket close and logout passed");
+
+    const peer = await connect();
+    await Promise.all([request(winner, loginA, successA), request(peer, loginB, successB)]);
+    const crash = expectInvalidation(winner, roleDown, 1011);
+    // Signal the Common Test process through stdout, outside the game protocol.
+    console.log("READY_FOR_ROLE_DOWN");
+    await crash;
+    const beforeExpiry = await roleInfo(peer, 102);
+    await expectInvalidation(peer, expired, 4002);
+    const fresh = await connect();
+    await request(fresh, loginB, successB);
+    assert.deepEqual(await roleInfo(fresh, 102), beforeExpiry);
+    await request(fresh, logout, loggedOut);
+    console.log("WSS role failure, session expiry, 1104 pushes, close codes and fresh login passed");
 } finally {
     for (const socket of sockets) socket.close();
     clearTimeout(deadline);

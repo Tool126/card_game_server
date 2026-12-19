@@ -21,6 +21,8 @@
         {listen_port, 8080},
         %% 空闲超时约 60 秒
         {websocket_idle_timeout, 60000},
+        %% 登录成功后会话最多保留 24 小时，心跳不续期
+        {session_lifetime_ms, 86400000},
         %% 单条游戏消息最大 64 KiB
         {websocket_max_message_size, 65536}
     ]},

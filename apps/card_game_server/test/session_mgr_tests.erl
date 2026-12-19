@@ -13,7 +13,7 @@ role_id_bounds_test() ->
         end, [1, Max]),
         ?assertEqual({error, bad_request}, session_mgr:bind(0, self())),
         ?assertEqual({error, bad_request}, session_mgr:bind(Max + 1, self())),
-        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Manager))
+        ?assertEqual(#{lifetime_ms => 60000, bindings => #{}, monitors => #{}}, sys:get_state(Manager))
     after
         stop_services(Roles, Manager, Sup)
     end.
@@ -62,9 +62,97 @@ takeover_ignores_old_connection_cleanup_test() ->
         ?assertMatch([{7001, _, worker, [role]}], supervisor:which_children(Sup)),
         NewPid ! logout,
         receive {logout, NewPid, Result} -> ?assertEqual(ok, Result) after 1000 -> error(logout_timeout) end,
-        ?assertEqual(#{bindings => #{}, monitors => #{}}, sys:get_state(Manager))
+        ?assertEqual(#{lifetime_ms => 60000, bindings => #{}, monitors => #{}}, sys:get_state(Manager))
     after
         NewPid ! logout,
+        stop_services(Roles, Manager, Sup)
+    end.
+
+%% 只修改管理器中的截止时间，模拟到期事件尚未出队，随后显式投递事件。
+expire_binding(Manager, RoleId) ->
+    sys:replace_state(Manager, fun(#{bindings := Bindings} = State) ->
+        Binding = maps:get(RoleId, Bindings),
+        Expired = Binding#{expires_at := erlang:monotonic_time(millisecond)},
+        State#{bindings := Bindings#{RoleId := Expired}}
+    end).
+
+expiry_matches_both_references_test() ->
+    {Roles, Manager, Sup} = start_services(),
+    try
+        Old = bind(101),
+        #{bindings := #{101 := #{timer := OldTimer}}} = sys:get_state(Manager),
+        Ref = bind(101),
+        receive {session_replaced, Old} -> ok after 1000 -> error(no_takeover) end,
+        ?assertEqual(false, erlang:read_timer(OldTimer)),
+        Other = bind(102),
+        Before = sys:get_state(Manager),
+        #{bindings := #{101 := #{timer := Timer}, 102 := #{role := OtherPid, timer := OtherTimer}}} = Before,
+        Manager ! {timeout, Timer, {expire, 101, Ref}},
+        ?assertEqual(Before, sys:get_state(Manager)),
+        Expired = expire_binding(Manager, 101),
+        Manager ! {timeout, OldTimer, {expire, 101, Old}},
+        Manager ! {timeout, OldTimer, {expire, 101, Ref}},
+        Manager ! {timeout, Timer, {expire, 101, Old}},
+        ?assertEqual(Expired, sys:get_state(Manager)),
+        Manager ! {timeout, Timer, {expire, 101, Ref}},
+        Manager ! {timeout, Timer, {expire, 101, Ref}},
+        receive {session_expired, Ref} -> ok after 1000 -> error(no_expiry) end,
+        ?assertEqual(stale, session_mgr:logout(Ref)),
+        receive {session_expired, Ref} -> error(duplicate_expiry) after 0 -> ok end,
+        ?assertEqual(false, erlang:read_timer(Timer)),
+        Auth = #{phase => authenticated, role_id => 102, role_pid => OtherPid, binding_ref => Other},
+        ?assertMatch({ok, #{role_id := 102}}, role:query(Auth)),
+        ?assertEqual(ok, session_mgr:logout(Other)),
+        ?assertEqual(false, erlang:read_timer(OtherTimer))
+    after
+        stop_services(Roles, Manager, Sup)
+    end.
+
+expired_login_and_logout_test() ->
+    {Roles, Manager, Sup} = start_services(),
+    try
+        Ref = bind(101),
+        expire_binding(Manager, 101),
+        New = bind(101),
+        receive {session_expired, Ref} -> ok after 1000 -> error(no_expiry) end,
+        receive {session_replaced, Ref} -> error(unexpected_takeover) after 0 -> ok end,
+        #{bindings := #{101 := #{role := Pid}}} = sys:get_state(Manager),
+        State = #{phase => authenticated, role_id => 101, role_pid => Pid, binding_ref => New},
+        ?assertMatch({ok, #{role_id := 101}}, role:query(State)),
+        expire_binding(Manager, 101),
+        ?assertEqual(stale, session_mgr:logout(New)),
+        receive {session_expired, New} -> ok after 1000 -> error(no_expiry) end,
+        await_empty(Manager, erlang:monotonic_time(millisecond) + 1000)
+    after
+        stop_services(Roles, Manager, Sup)
+    end.
+
+%% 到期消息已经排队，但连接在管理器通知前消失，仍须清理角色和两个监控。
+expiry_without_receiver_test() ->
+    {Roles, Manager, Sup} = start_services(),
+    Parent = self(),
+    {Conn, Mon} = spawn_monitor(fun() ->
+        Parent ! {bound, self(), bind(101)},
+        receive stop -> ok end
+    end),
+    try
+        Ref = receive {bound, Conn, R} -> R after 1000 -> error(no_login) end,
+        #{bindings := #{101 := #{role := Role, timer := Timer}}} = expire_binding(Manager, 101),
+        RoleMon = monitor(process, Role),
+        ok = sys:suspend(Manager),
+        try
+            Manager ! {timeout, Timer, {expire, 101, Ref}},
+            Conn ! stop,
+            receive {'DOWN', Mon, process, Conn, normal} -> ok after 1000 -> error(conn_alive) end
+        after
+            sys:resume(Manager)
+        end,
+        receive {'DOWN', RoleMon, process, Role, normal} -> ok after 1000 -> error(role_alive) end,
+        ?assertEqual(false, erlang:read_timer(Timer)),
+        await_empty(Manager, erlang:monotonic_time(millisecond) + 1000),
+        ?assertMatch({ok, #{role_id := 101}}, role_mgr:load(101))
+    after
+        Conn ! stop,
         stop_services(Roles, Manager, Sup)
     end.
 
@@ -141,7 +229,7 @@ await_queued(Manager, Deadline) ->
 
 start_services() ->
     {ok, Roles} = role_mgr:start_link(),
-    {ok, Manager} = session_mgr:start_link(),
+    {ok, Manager} = session_mgr:start_link(60000),
     {ok, Sup} = role_sup:start_link(),
     {Roles, Manager, Sup}.
 

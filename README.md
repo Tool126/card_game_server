@@ -49,12 +49,15 @@ node scripts/protocol_smoke.mjs ws://127.0.0.1:8080/ws
         {listen_ip, {127, 0, 0, 1}},
         {listen_port, 8080},
         {websocket_idle_timeout, 60000},
+        {session_lifetime_ms, 86400000},
         {websocket_max_message_size, 65536}
     ]}
 ].
 ```
 
 空闲超时允许 1000～86400000 毫秒，单条消息上限允许 529～16777216 字节，含包头。超出范围时服务会拒绝启动。端口设为 `0` 时由操作系统分配端口。修改配置后重新构建 release，也可以用 `RELX_CONFIG_PATH` 指向一份独立的 `sys.config` 文件。
+
+`session_lifetime_ms` 从登录登记成功时开始计算，默认 24 小时，允许 1000～4294967295 毫秒。心跳可以避免连接空闲超时，无法延长会话有效期。
 
 ## 本地 WSS
 
@@ -80,11 +83,13 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 ## 登录与角色测试
 
-[proto_11.proto](apps/card_game_server/proto/proto_11.proto) 定义了登录 `1101`、登出 `1102` 和顶号通知 `1105`。同一账号由最后成功登录的连接持有。登出保留连接，断线立即清理，暂不支持恢复。详见[会话流程](docs/current-workflow.md#实验四两个客户端登录同一账号)。
+[proto_11.proto](apps/card_game_server/proto/proto_11.proto) 定义了登录 `1101`、登出 `1102`、失效通知 `1104` 和顶号通知 `1105`。同一账号由最后成功登录的连接持有。登出保留连接，断线立即清理，暂不支持恢复。详见[会话流程](docs/current-workflow.md#实验四两个客户端登录同一账号)。
 
 **新老玩家都只发一次 `1101`**。客户端通过 WSS 提交 1～512 字节的 ticket。服务端验证凭据取得 `RoleId`，首次登录自动创建角色，已有角色保留原进度。角色数据就绪后启动或复用唯一的角色进程，绑定成功才返回 `role_id`。如果角色服务不可用，返回 `ROLE_UNAVAILABLE = 15`，可在原连接重试。
 
-角色记录由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 保存在内存中。管理器或服务重启后，下一次登录会初始化新记录。同号接管复用 [role](apps/card_game_server/src/mod/role/role.erl) 进程并更换绑定引用。登出或断线释放进程，记录保留。角色进程异常退出时，对应的 WebSocket 以 `1011` 关闭，需重新登录。
+角色记录由 [role_mgr](apps/card_game_server/src/mod/role/role_mgr.erl) 保存在内存中。角色数据管理器或服务重启后，下一次登录会初始化新记录。同号接管复用 [role](apps/card_game_server/src/mod/role/role.erl) 进程并更换绑定引用。登出或断线释放进程，记录保留。
+
+**会话失效**时服务端先撤权，再尝试推送 `1104` 并关闭对应连接。会话到期为 `EXPIRED`（关闭码 `4002`），角色进程退出为 `ROLE_DOWN`（关闭码 `1011`）。即使推送丢失，客户端也要在新连接上重新登录。
 
 **查询自己的角色**。登录后发送 [proto_20.proto](apps/card_game_server/proto/proto_20.proto) 定义的 `2001` 空请求。服务端按连接身份返回角色 ID、名字、等级、经验和创建时间。未登录、登出或绑定已被替换时返回 `INVALID_STATE`，查询超时返回 `ROLE_UNAVAILABLE`。详见[客户端字节样例](docs/protocol.md#20-组的角色查询)。
 
@@ -94,6 +99,6 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 
 `/health/live` 检查 HTTP 接入。`/health/ready` 依次检查 `session_mgr`、`role_mgr`、`role_sup`，每项最多等待 200 毫秒，任一缺失或超时返回 HTTP 503。就绪检查不校验账号验证器。
 
-运行 `rebar3 ct` 即可用合成账号验证并发首次登录、角色查询、顶号、异常断线与角色回收。测试自行启动临时 WSS 服务，注入测试验证器，调用 [session_smoke.mjs](scripts/session_smoke.mjs)，结束后停止服务并清理证书。正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
+运行 `rebar3 ct` 即可用合成账号验证并发首次登录、角色查询、顶号、失效推送、异常断线与角色回收。测试自行启动临时 WSS 服务，注入测试验证器，调用 [session_smoke.mjs](scripts/session_smoke.mjs)，结束后停止服务并清理证书。正式包未接真实账号系统，格式有效的登录请求在 WS 下返回 `WSS_REQUIRED`，WSS 下缺少验证器时返回 `AUTH_UNAVAILABLE`。
 
 完整回归可运行 `rebar3 do clean, compile, eunit`、`rebar3 ct`、`rebar3 as prod release`、`scripts/test_transport.sh`。集成测试会自行生成临时 CA，在随机端口依次启动 WS 和 WSS，结束后清理临时文件。

@@ -19,10 +19,10 @@ start_link(Config) ->
         Config
     ).
 
-init(Config) ->
+init(#{session_lifetime_ms := Lifetime} = Config) ->
     %% 会话登记丢失后必须一并重启网关，避免旧连接沿用缓存的身份
     Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
-    Sessions = #{id => session_mgr, start => {session_mgr, start_link, []}},
+    Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime]}},
     RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
         type => supervisor, shutdown => infinity},
     Listener = gateway:child_spec(Config),

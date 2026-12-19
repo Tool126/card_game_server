@@ -26,7 +26,9 @@ run_clients(Scripts, CertDir, Options) ->
         (<<"slow">>) -> timer:sleep(4000), {ok, 101};
         (_) -> {error, invalid_ticket}
     end,
-    Settings = [{ticket_verifier, Verify}, {listen_port, 0} | proplists:delete(listen_port, Options)],
+    %% 覆盖真实会话时钟，给前面的慢验证用例留出时间。
+    Settings = [{ticket_verifier, Verify}, {listen_port, 0}, {session_lifetime_ms, 5000}
+                | proplists:delete(listen_port, Options)],
     ok = application:load(card_game_server),
     try
         ok = application:set_env([{card_game_server, Settings}]),
@@ -52,12 +54,17 @@ run_clients(Scripts, CertDir, Options) ->
 
 run(Program, Args, Env) ->
     Port = open_port({spawn_executable, Program},
-        [{args, Args}, {env, Env}, exit_status, stderr_to_stdout, binary]),
+        [{args, Args}, {env, Env}, exit_status, stderr_to_stdout, binary, {line, 4096}]),
     collect(Port).
 
 collect(Port) ->
     receive
-        {Port, {data, Data}} -> ct:log("~ts", [Data]), collect(Port);
+        %% 两个客户端都已收到登录响应并开始监听推送，才结束其中一个角色。
+        {Port, {data, {eol, <<"READY_FOR_ROLE_DOWN">>}}} ->
+            {101, Pid, worker, [role]} = lists:keyfind(101, 1, supervisor:which_children(role_sup)),
+            exit(Pid, kill),
+            collect(Port);
+        {Port, {data, {_, Data}}} -> ct:log("~ts", [Data]), collect(Port);
         {Port, {exit_status, 0}} -> ok;
         {Port, {exit_status, Code}} -> ct:fail({exit_status, Code})
     after 30000 ->
