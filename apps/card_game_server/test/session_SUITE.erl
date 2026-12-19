@@ -1,9 +1,9 @@
 %% 在独立的本机 WSS 监听器上运行真实客户端。验证器只随测试编译。
 -module(session_SUITE).
 
--export([all/0, clients/1, readiness/1, repeated_restart/1, role_restart/1, role_binding/1]).
+-export([all/0, clients/1, readiness/1, repeated_restart/1, role_restart/1, role_binding/1, node_restart/1]).
 
-all() -> [clients, readiness, repeated_restart, role_restart, role_binding].
+all() -> [clients, readiness, repeated_restart, role_restart, role_binding, node_restart].
 
 clients(Config) ->
     %% Common Test 运行时工作目录是日志目录，按测试源码位置寻找项目脚本。
@@ -37,7 +37,8 @@ run_clients(Scripts, CertDir, Options) ->
             Url = "wss://127.0.0.1:" ++ integer_to_list(ranch:get_port(gateway)) ++ "/ws",
             run(os:find_executable("node"), [filename:join(Scripts, "session_smoke.mjs"), Url],
                 [{"NODE_EXTRA_CA_CERTS", filename:join(CertDir, "ca.crt")}]),
-            #{bindings := Bindings, monitors := Monitors} = sys:get_state(session_mgr),
+            #{bindings := Bindings, monitors := Monitors, tokens := Tokens} = sys:get_state(session_mgr),
+            0 = map_size(Tokens),
             0 = map_size(Bindings),
             0 = map_size(Monitors),
             {ok, #{role_id := 101, name := <<"Player101">>}} = role_mgr:load(101),
@@ -93,6 +94,7 @@ role_restart(_Config) ->
         Sup = whereis(card_game_server_sup),
         ok = role_mgr:ensure_role(101),
         {ok, Role} = role_sup:start_role(101),
+        {ok, _, Token} = session_mgr:bind(101, Role),
         Manager = whereis(role_mgr),
         Session = whereis(session_mgr),
         RoleSup = whereis(role_sup),
@@ -101,6 +103,7 @@ role_restart(_Config) ->
         await_restart(Sup, Session, Gateway, erlang:monotonic_time(millisecond) + 3000),
         false = is_process_alive(Role),
         false = is_process_alive(RoleSup),
+        {error, 'INVALID_RESUME_TOKEN'} = session:resume(Token, session:connected(#{transport => wss})),
         Manager = whereis(role_mgr),
         {ok, NewRole} = role_sup:start_role(101),
         NewSession = whereis(session_mgr),
@@ -173,17 +176,17 @@ role_binding(_Config) ->
         Verify = fun(<<Id>>) -> {ok, Id} end,
         ok = application:set_env(card_game_server, ticket_verifier, Verify),
         State = session:connected(#{transport => wss}),
-        {ok, 101, #{role_pid := Pid, binding_ref := OldRef} = Old} = session:login(<<101>>, State),
-        {ok, 102, #{role_pid := Other, binding_ref := OtherRef} = Independent} = session:login(<<102>>, State),
+        {ok, 101, _, #{role_pid := Pid, binding_ref := OldRef} = Old} = session:login(<<101>>, State),
+        {ok, 102, _, #{role_pid := Other, binding_ref := OtherRef} = Independent} = session:login(<<102>>, State),
         Parent = self(),
         {Conn, ConnMon} = spawn_monitor(fun() ->
-            {ok, 101, #{role_pid := Current} = Auth} = session:login(<<101>>, State),
-            Parent ! {bound, self(), Current},
+            {ok, 101, Token, #{role_pid := Current} = Auth} = session:login(<<101>>, State),
+            Parent ! {bound, self(), Current, Token},
             receive query -> Parent ! {reply, self(), role:query(Auth)} end,
             receive stop -> ok end
         end),
         try
-            receive {bound, Conn, Pid} -> ok after 2000 -> ct:fail(takeover) end,
+            Resume = receive {bound, Conn, Pid, T} -> T after 2000 -> ct:fail(takeover) end,
             receive {session_replaced, OldRef} -> ok after 1000 -> ct:fail(no_push) end,
             ok = session:disconnect(Old),
             #{bindings := Bindings, monitors := Monitors} = sys:get_state(session_mgr),
@@ -195,6 +198,13 @@ role_binding(_Config) ->
             RoleMon = monitor(process, Pid),
             exit(Conn, kill),
             receive {'DOWN', ConnMon, process, Conn, killed} -> ok after 1000 -> ct:fail(conn_alive) end,
+            {ok, 101, Rotated, #{role_pid := Pid} = Restored} =
+                await_resume(Resume, State, erlang:monotonic_time(millisecond) + 1500),
+            true = Rotated =/= Resume,
+            {ok, #{role_id := 101}} = role:query(Restored),
+            {error, 'INVALID_RESUME_TOKEN'} = session:resume(Resume, State),
+            {ok, _} = session:logout(Restored),
+            {error, 'INVALID_RESUME_TOKEN'} = session:resume(Rotated, State),
             receive {'DOWN', RoleMon, process, Pid, normal} -> ok after 1500 -> ct:fail(role_alive) end,
             {ok, #{role_id := 101}} = role_mgr:load(101),
             {ok, #{role_id := 102}} = role:query(Independent),
@@ -217,4 +227,40 @@ await_no_roles(Deadline) ->
                 true -> erlang:yield(), await_no_roles(Deadline);
                 false -> ct:fail({roles_alive, Children})
             end
+    end.
+
+%% 两个先后启动的独立虚拟机只通过标准输入输出与测试进程通信。
+node_restart(_Config) ->
+    Token = with_node(fun(Peer) ->
+        ok = peer:call(Peer, role_mgr, ensure_role, [101]),
+        {ok, Role} = peer:call(Peer, role_sup, start_role, [101]),
+        {ok, _, T} = peer:call(Peer, session_mgr, bind, [101, Role]),
+        T
+    end),
+    with_node(fun(Peer) ->
+        {error, 'INVALID_RESUME_TOKEN'} = peer:call(Peer, session_mgr, resume, [Token]),
+        {error, not_found} = peer:call(Peer, role_mgr, load, [101]),
+        [] = peer:call(Peer, supervisor, which_children, [role_sup]),
+        ok
+    end).
+
+with_node(Test) ->
+    Paths = [filename:dirname(code:which(Mod)) || Mod <- [session_mgr, ranch, cow_http, cowboy]],
+    {ok, Peer, _} = peer:start_link(#{connection => standard_io, args => ["+S", "2", "-pa" | Paths]}),
+    try
+        ok = peer:call(Peer, application, load, [card_game_server]),
+        ok = peer:call(Peer, application, set_env, [card_game_server, listen_port, 0]),
+        {ok, _} = peer:call(Peer, application, ensure_all_started, [card_game_server]),
+        Test(Peer)
+    after
+        peer:stop(Peer)
+    end.
+
+await_resume(Token, State, Deadline) ->
+    case session:resume(Token, State) of
+        {error, 'SESSION_ACTIVE'} ->
+            true = erlang:monotonic_time(millisecond) < Deadline,
+            erlang:yield(),
+            await_resume(Token, State, Deadline);
+        Result -> Result
     end.

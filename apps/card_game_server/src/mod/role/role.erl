@@ -2,7 +2,7 @@
 -module(role).
 -behaviour(gen_server).
 
--export([start_link/2, attach/4, query/1, get_info/1, stop/1]).
+-export([start_link/2, attach/5, query/1, get_info/1, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(CALL_TIMEOUT, 1000).
@@ -20,10 +20,10 @@ start_link(Data, {Caller, Ref, Deadline}) ->
             end
     end.
 
--spec attach(pid(), role_mgr:role_id(), integer(), reference()) ->
+-spec attach(pid(), role_mgr:role_id(), session_mgr:intent(), integer(), reference()) ->
     {ok, reference()} | {error, common_pb:'ErrorCode'() | bad_request}.
-attach(Pid, RoleId, Deadline, Gate) ->
-    request(Pid, {attach, RoleId, Deadline, Gate}).
+attach(Pid, RoleId, Intent, Deadline, Gate) ->
+    request(Pid, {attach, RoleId, Intent, Deadline, Gate}).
 
 %% 客户端只能查询当前绑定，不能复用不带身份的服内读取接口。
 -spec query(map()) -> {ok, role_mgr:data()} | {error, 'INVALID_STATE' | 'ROLE_UNAVAILABLE'}.
@@ -73,9 +73,9 @@ init({Data, Ref}) ->
     {ok, #{data => Data, pending => {Ref, Timer}}}.
 
 %% 角色确认身份后才提交。等待期间管理器只发异步通知，不会同步回调此进程。
-handle_call({attach, RoleId, Deadline, Gate}, {Conn, _}, #{data := #{role_id := RoleId}} = State)
+handle_call({attach, RoleId, Intent, Deadline, Gate}, {Conn, _}, #{data := #{role_id := RoleId}} = State)
         when is_integer(Deadline), is_reference(Gate), is_pid(Conn), node(Conn) =:= node() ->
-    case session_mgr:claim(RoleId, Conn, Deadline, Gate) of
+    case session_mgr:claim(RoleId, Conn, Intent, Deadline, Gate) of
         {ok, Ref, ExpiresAt} ->
             NewState = confirm_start(State),
             Binding = #{conn => Conn, ref => Ref, gate => Gate, expires_at => ExpiresAt},
@@ -85,13 +85,13 @@ handle_call({attach, RoleId, Deadline, Gate}, {Conn, _}, #{data := #{role_id := 
         {error, _} = Error ->
             {reply, Error, State}
     end;
-handle_call({attach, _RoleId, _Deadline, _Gate}, _From, State) ->
+handle_call({attach, _RoleId, _Intent, _Deadline, _Gate}, _From, State) ->
     {reply, {error, 'ROLE_UNAVAILABLE'}, State};
 handle_call({query, RoleId, Ref}, {Conn, _},
-        #{binding := #{conn := Conn, ref := Ref, expires_at := ExpiresAt},
+        #{binding := #{conn := Conn, ref := Ref, gate := Gate, expires_at := ExpiresAt},
           data := #{role_id := RoleId} = Data} = State) ->
     %% 管理器的定时消息可能还在排队，必须在角色实际执行请求时再判断。
-    case session:expired(erlang:monotonic_time(millisecond), ExpiresAt) of
+    case not session_mgr:active(Gate) orelse session:expired(erlang:monotonic_time(millisecond), ExpiresAt) of
         true -> {reply, {error, 'INVALID_STATE'}, State};
         false -> {reply, {ok, Data}, State}
     end;
@@ -115,6 +115,8 @@ handle_cast(_Message, State) ->
 
 handle_info({started, Ref}, #{pending := {Ref, _}} = State) ->
     {noreply, confirm_start(State)};
+handle_info({detach, Ref}, #{binding := #{ref := Ref} = Binding} = State) ->
+    {noreply, State#{binding := maps:remove(conn, Binding)}};
 handle_info({release, Ref}, #{binding := #{ref := Ref}} = State) ->
     {stop, normal, State};
 handle_info({cancel_binding, Gate}, #{binding := #{gate := Gate}} = State) ->

@@ -1,7 +1,7 @@
 %% 连接持有自己的会话状态，角色 ID 与连接的绑定由 session_mgr 统一管理。
 -module(session).
 
--export([connected/1, login/2, logout/1, expired/2, matches_binding/2, disconnect/1]).
+-export([connected/1, login/2, resume/2, logout/1, expired/2, matches_binding/2, disconnect/1]).
 
 -define(VERIFY_TIMEOUT, 2000).
 
@@ -9,7 +9,9 @@
 connected(State) ->
     State#{phase => connected, connected_at => erlang:monotonic_time(millisecond)}.
 
--spec login(binary(), map()) -> {ok, role_mgr:role_id(), map()} | {error, common_pb:'ErrorCode'()}.
+-type auth_result() :: {ok, role_mgr:role_id(), binary(), map()} | {error, common_pb:'ErrorCode'()}.
+
+-spec login(binary(), map()) -> auth_result().
 login(_Ticket, #{phase := connected, transport := ws}) ->
     {error, 'WSS_REQUIRED'};
 login(Ticket, #{phase := connected, transport := wss} = State) ->
@@ -17,19 +19,34 @@ login(Ticket, #{phase := connected, transport := wss} = State) ->
         {ok, RoleId} ?= verify(Ticket),
         %% 角色数据就绪后再绑定，初始化失败不能顶掉已有连接。
         ok ?= role_mgr:ensure_role(RoleId),
-        {ok, Pid, Ref} ?= bind(RoleId, true),
-        NewState = State#{phase => authenticated, role_id => RoleId, role_pid => Pid, binding_ref => Ref},
-        {ok, RoleId, NewState}
+        {ok, Pid, Ref, Token} ?= bind(RoleId, true),
+        authenticated(RoleId, Pid, Ref, Token, State)
     end;
 login(_Ticket, _State) ->
     {error, 'INVALID_STATE'}.
+
+%% 恢复只能使用新连接，不能在已有身份或已经登出的连接上切换角色。
+-spec resume(binary(), map()) -> auth_result().
+resume(_, #{phase := connected, transport := ws}) ->
+    {error, 'WSS_REQUIRED'};
+resume(Token, #{phase := connected, transport := wss} = State) when not is_map_key(logged_out, State) ->
+    maybe
+        {ok, RoleId, Pid, Ref, NewToken} ?= session_mgr:resume(Token),
+        authenticated(RoleId, Pid, Ref, NewToken, State)
+    end;
+resume(_, _) ->
+    {error, 'INVALID_STATE'}.
+
+authenticated(RoleId, Pid, Ref, Token, State) ->
+    NewState = State#{phase => authenticated, role_id => RoleId, role_pid => Pid, binding_ref => Ref},
+    {ok, RoleId, Token, NewState}.
 
 %% 登出后立刻登录时，监督进程可能刚好还在移除旧 PID。只在确认它已退出且未提交时重试一次。
 bind(RoleId, Retry) ->
     maybe
         {ok, Pid} ?= role_sup:start_for_login(RoleId),
         case session_mgr:bind(RoleId, Pid) of
-            {ok, Ref} -> {ok, Pid, Ref};
+            {ok, Ref, Token} -> {ok, Pid, Ref, Token};
             {error, 'ROLE_UNAVAILABLE'} = Error when Retry ->
                 case is_process_alive(Pid) of
                     true -> Error;
@@ -44,7 +61,7 @@ logout(#{phase := authenticated, binding_ref := Ref} = State) ->
     case session_mgr:logout(Ref) of
         ok ->
             NewState = maps:without([role_id, role_pid, binding_ref], State),
-            {ok, NewState#{phase := connected}};
+            {ok, NewState#{phase := connected, logged_out => true}};
         stale ->
             {error, 'INVALID_STATE'};
         {error, _} = Error -> Error

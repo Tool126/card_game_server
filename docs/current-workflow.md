@@ -1,6 +1,6 @@
 # 从启动到第一条心跳，读懂卡牌游戏服务端
 
-**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出、顶号和接收会话失效通知。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统、数据库和卡牌对局还没有接入。
+**普通客户端可以连上服务器发心跳，测试客户端还可以通过 WSS 登录、查询角色、登出、顶号、断线恢复和接收会话失效通知。** 下面先用心跳讲解通用流程，再用[双客户端登录实验](#实验四两个客户端登录同一账号)讲解会话。首次登录会自动创建一份内存角色记录。登录成功时，角色进程已经运行并绑定到当前连接。正式账号系统、数据库和卡牌对局还没有接入。
 
 假设你要写游戏的启动界面。界面上有四行字，默认服务能让前两行亮起来。
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 已连接 | WebSocket 握手成功，双方选定 `card-game.v2` | 能做到 |
 | 服务器时间 | 发送 `1001`，读出响应里的 `server_time` | 能做到 |
-| 登录成功 | 发送 `1101`，收到角色 ID | 测试环境可用，首次自动建角，随后绑定会话 |
+| 登录成功 | 发送 `1101`，收到角色 ID 和恢复凭据 | 测试环境可用，首次自动建角，随后绑定会话 |
 | 我的角色 | 发送 `2001`，收到角色资料 | 登录后可用，由当前角色进程读取 |
 
 整篇跟着同一条请求走。客户端问“现在几点了”，用 `1001` 表示要做的事，用 `42` 标记这一次提问。等响应回来，我们要知道谁收到了问题、哪行 Erlang 取了时间、客户端怎么认出这是给自己的回答。
@@ -153,8 +153,8 @@ websocket_handle/2
 | 包长怎么算，错误怎么回 | [protocol/protocol.erl](../apps/card_game_server/src/protocol/protocol.erl) 的 `handle_binary/2`、`packet/3`、`error_response/4` |
 | `1001` 为什么交给 `network_handler` | [protocol/mapping.erl](../apps/card_game_server/src/protocol/mapping.erl) 的 `lookup/1` |
 | 时间从哪里来 | [mod/network/network.erl](../apps/card_game_server/src/mod/network/network.erl) 的 `heartbeat/0` |
-| 谁处理登录和登出 | [session.erl](../apps/card_game_server/src/mod/session/session.erl) 的 `login/2` 和 `logout/1` |
-| 谁判断账号属于哪条连接 | [session_mgr.erl](../apps/card_game_server/src/mod/session/session_mgr.erl) 的 `handle_call/3` 与 `release/3` |
+| 谁处理登录、恢复和登出 | [session.erl](../apps/card_game_server/src/mod/session/session.erl) 的 `login/2`、`resume/2` 和 `logout/1` |
+| 谁判断账号属于哪条连接 | [session_mgr.erl](../apps/card_game_server/src/mod/session/session_mgr.erl) 的 `handle_call/3` 与 `release/4` |
 | 会话消息在哪里定义 | [proto_11.proto](../apps/card_game_server/proto/proto_11.proto) |
 | 如何查询自己的角色 | [proto_20.proto](../apps/card_game_server/proto/proto_20.proto)、[role_handler.erl](../apps/card_game_server/src/mod/role/role_handler.erl) 和 [role.erl](../apps/card_game_server/src/mod/role/role.erl) |
 | 消息结构、错误码在哪里定义 | [proto_10.proto](../apps/card_game_server/proto/proto_10.proto) 和 [common.proto](../apps/card_game_server/proto/common.proto) |
@@ -222,7 +222,7 @@ message Proto_1002 {
 | 1001 | 服务端发给客户端 | `Proto_1001.Response` | `#{server_time => 1700000000}` |
 | 1002 | 仅服务端发给客户端 | `Proto_1002.Response` | `#{cmd => 1003, code => 'UNKNOWN_COMMAND'}` |
 
-会话组使用同样的包头。`1101` 登录和 `1102` 登出都有 Request 和 Response。登录成功只带字段号 2 的 `role_id`。登出成功只发 14 字节包头。`1104`（失效）和 `1105`（顶号）只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
+会话组使用同样的包头。`1101` 登录、`1102` 登出和 `1103` 恢复都有 Request 和 Response。登录与恢复成功都带字段号 2 的 `role_id` 和字段号 3 的 `resume_token`。登出成功只发 14 字节包头。`1104`（失效）和 `1105`（顶号）只定义 Push，供服务端主动通知旧连接。参见[完整协议编号表](protocol.md#2-怎样给功能分配编号)。
 
 **同一个命令号怎么分清请求和回答？** 服务端收到客户端的 `1001`，按 `Proto_1001.Request` 解码。客户端收到服务端的 `1001`，按 `Proto_1001.Response` 解码。类型名称不会写入包头。两端都要遵守方向约定，同号消息无法仅凭包头判断发送者原本想编码哪种正文。
 
@@ -275,7 +275,7 @@ bin/card_game_server foreground
           → OTP 调用 card_game_server_sup:init(Config)
               → gateway:child_spec(Config)
           → role_mgr:start_link() 启动角色数据管理器
-          → session_mgr:start_link(Lifetime) 按配置的会话有效期启动会话管理器
+          → session_mgr:start_link(Lifetime, Window) 传入会话有效期和恢复窗口
           → role_sup:start_link() 启动角色监督进程
           → 再启动 Ranch 网关子树
               → 监听本机 8080 端口，等待客户端
@@ -334,6 +334,7 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
     listen_port => 8080,
     websocket_idle_timeout => 60000,
     session_lifetime_ms => 86400000,
+    session_resume_window_ms => 60000,
     websocket_max_message_size => 65536
 }}
 ~~~
@@ -346,6 +347,7 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 | `listen_port` | 客户端地址里的 `8080` 来自这里 | 整数 0～65535，0 让系统分配端口 |
 | `websocket_idle_timeout` | 长时间没有收到数据时，Cowboy 会结束空闲连接，默认约 60 秒 | 1000～86400000 毫秒 |
 | `session_lifetime_ms` | 从会话登记成功算起，默认 24 小时。心跳不会续期 | 1000～4294967295 毫秒 |
+| `session_resume_window_ms` | 意外断线后最多等待 60 秒（默认值），不超过原会话期限 | 1000～4294967295 毫秒 |
 | `websocket_max_message_size` | 默认一个游戏包最多 65536 字节 | 529～16777216 字节，含包头 |
 
 如果把端口填成 `65536`，`load/0` 会返回 `{error, {invalid_config, listen_port, 65536}}`。这是程序读配置时就能发现的错误。如果填了合法的 `8080`，但已有别的程序占用它，配置校验会通过，到监听端口时才会遇到 `eaddrinuse`。
@@ -358,9 +360,9 @@ server=_build/prod/rel/card_game_server/bin/card_game_server
 start_link(Config) ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, Config).
 
-init(#{session_lifetime_ms := Lifetime} = Config) ->
+init(#{session_lifetime_ms := Lifetime, session_resume_window_ms := Window} = Config) ->
     Roles = #{id => role_mgr, start => {role_mgr, start_link, []}},
-    Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime]}},
+    Sessions = #{id => session_mgr, start => {session_mgr, start_link, [Lifetime, Window]}},
     RoleSup = #{id => role_sup, start => {role_sup, start_link, []},
         type => supervisor, shutdown => infinity},
     Listener = gateway:child_spec(Config),
@@ -369,7 +371,7 @@ init(#{session_lifetime_ms := Lifetime} = Config) ->
 ~~~
 
 1. `?MODULE` 在这里展开为 `card_game_server_sup`。第一个参数让监督进程用这个名字在本节点注册。后面可以通过名字找到它。
-2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init/1` 收到的 map，模式匹配将其中的 `session_lifetime_ms` 取出，赋给 `Lifetime`。
+2. 第二个参数指定由哪个模块提供 `init/1`。第三个参数 `Config` 就是 `init/1` 收到的 map，模式匹配将会话有效期和恢复窗口分别赋给 `Lifetime` 和 `Window`。
 3. 列表中有四份启动说明。OTP 先启动角色数据管理器，再启动会话管理器、角色监督进程，最后启动网关。
 4. `rest_for_one` 表示某个子进程需要重启时，排在它后面的子进程也一起重启。例如 `session_mgr` 崩溃后，角色进程和旧连接都会结束。`role_mgr` 排在前面，角色记录保留。若 `role_mgr` 崩溃，则内存记录丢失，后面三个也会重启。
 5. 顶层监督进程在 10 秒内最多允许 3 次重启。超过限制时监督进程会退出，避免持续重启。
@@ -809,8 +811,8 @@ session:login/2
   → role_sup:start_for_login(101) 启动或复用角色进程 P
   → session_mgr:bind(101, P)      连接向 P 发起绑定
   → role:handle_call/3            P 确认自己管理 101
-  → session_mgr:claim/4           P 请求管理器登记，收到绑定引用和绝对截止时间
-  → 返回 1101                     客户端读到 role_id = 101
+  → session_mgr:claim/5           P 请求管理器登记，收到绑定引用和绝对截止时间
+  → 返回 1101                     客户端读到 role_id = 101 和恢复凭据
 ~~~
 
 A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可以用请求编号 42。A 的连接状态里记着角色进程 P，B 的连接状态里记着另一个 PID。各自的 `role_handler:handle/3` 调用 `role:query/1`，由角色进程核对发起调用的连接 PID、角色 ID、绑定引用和会话有效期。A 收到 `Player101`，B 收到 `Player102`。普通查询不用排队经过全服共用的 `session_mgr`。
@@ -823,14 +825,32 @@ A 和 B 此时都能发送 `2001`。请求正文都是空的，两人也都可�
 2. B 发 `1101`。`session_handler` 取出 ticket，调用 `session:login/2`，由 `session` 内部的 `verify/1` 启动临时进程验证凭据，B 的连接进程最多等 2 秒。验证失败只给 B 回错误结果，A 仍然在线。验证通过后先用 `role_mgr:ensure_role(101)` 确认角色数据，找到已有的 P，再调用 `session_mgr:bind(101, P)`。如果角色服务不可用，B 收到错误码 15，A 仍然在线。
 3. 管理器串行处理登记。角色 101 继续由 P 处理，连接换成 B，绑定引用换成 RefB，旧监控解除。管理器向 A 发 Erlang 消息 `{session_replaced, RefA}`。B 的成功回包和 A 的通知经过两条连接，客户端收到的先后顺序不固定。
 4. A 的 [websocket_info/2](../apps/card_game_server/src/gateway/websocket_handler.erl) 调用 `session:matches_binding/2` 核对引用，匹配时由网关发出游戏推送 `1105`，请求编号为 0。接着用 WebSocket 关闭码 `4001` 结束连接。即使 A 还来得及发送登出，管理器也会拒绝旧的 PID 和引用，B 仍然可以正常登出。
-5. B 发 `1102`，管理器解除登记，通知 P 核对 RefB 后退出，内存记录仍在。B 回到 `connected`，可以沿用同一条连接再次登录。若连接进程异常退出，管理器会收到 `DOWN`，也能清理登记。
+5. B 发 `1102`，管理器解除登记，通知 P 核对 RefB 后退出，内存记录仍在。B 回到 `connected`，可以沿用同一条连接再次登录。若已登录的连接进程异常退出，管理器会收到 `DOWN`，会话进入待恢复状态。
 
 **如果 B 等不到登录结果，A 会被顶掉吗？** 关键在于管理器是否已经提交登记。角色确认与登记共用 1 秒期限，超时后尝试取消。管理器和 B 通过同一个原子变量争取提交或取消的权利，只有一方能成功。
 
 - B 先取消，管理器后来取到请求也不会替换 A。若角色尚未响应，B 收到错误码 15。若请求已进入会话登记阶段，B 收到错误码 10。两种情况均可在同一连接重试。
 - 管理器先提交，A 可能已经收到顶号通知。这时 B 等不到结果会收到错误码 11，连接按 1011 关闭。管理器通过进程监控清理 B 的登记。登出超时也按 11 处理。
 
-当前断线会立即清理会话并通知角色进程退出。重新连接时需要再次登录。
+#### 断网之后，连接和角色分别去了哪里
+
+假设玩家 101 进入游戏后从 Wi-Fi 切换到移动网络，原连接 A 中断。A 的进程结束了，角色进程 P 仍能继续运行。服务端把这段等待新连接的时间称为恢复窗口。
+
+~~~text
+A 登录 1101 → 绑定角色 P，得到凭据 T1
+A 意外断线 → 管理器收到 DOWN → 撤销 A 的权限，保留 P，状态变成 detached
+B 新建 WSS → 发 1103(T1) → 绑定同一个 P，返回角色 101 和新凭据 T2
+B 查询 2001 → P 核对 B 和新绑定引用 → 返回角色资料
+B 登出 1102 → 撤销 T2 并释放 P，角色记录保留
+~~~
+
+1. A 登录成功时拿到 32 字节的 `resume_token`。客户端只在内存中保存它。管理器用 SHA-256 摘要找到角色 ID，连接状态和角色数据中都不存原始凭据。
+2. [websocket_handler:terminate/3](../apps/card_game_server/src/gateway/websocket_handler.erl) 遇到网络中断或空闲超时，会让管理器通过进程监控确认断线。主动关闭 WebSocket、协议错误或会话操作结果不确定时会先要求清理，不能恢复。
+3. 管理器从确认断线开始计时。默认窗口是 60 秒。若原会话只剩 10 秒，最多等 10 秒。到期时，管理器撤销摘要索引，通知 P 退出。只要角色记录还在内存，重新登录就能加载它。
+4. B 在新 WSS 连接上发 `1103`，只带 T1。[session:resume/2](../apps/card_game_server/src/mod/session/session.erl) 检查连接状态，[session_mgr:resume/1](../apps/card_game_server/src/mod/session/session_mgr.erl) 查找 P。P 串行处理绑定，管理器提交时再次检查凭据、截止时间和 PID。即使两个请求同时查到了 P，也只有一个能用 T1 成功恢复。
+5. 恢复后 T1 立即失效，原来的会话截止时间保持不变。旧连接的断开通知、过期消息或释放请求带着旧引用，不能操作新绑定。
+
+收到错误码 17 表示 A 仍在线，B 可稍后重试。错误码 16 表示凭据已失效，需要重新登录。如果恢复回包丢失，直接用 ticket 重新登录。完整示例见[恢复协议](protocol.md#断线恢复的客户端流程)。
 
 #### 一直发心跳，为什么还会收到 1104
 
@@ -884,4 +904,4 @@ _build/prod/rel/card_game_server/bin/card_game_server stop
 2. **想知道某个协议为什么没有进入业务函数，先看哪里？** 先看有没有握手成功、是否收到 `1002`。如果原因为 `UNKNOWN_COMMAND`，先查 `.proto` 是否定义并编译了该命令，再查对应组的 `handle/3` 有没有匹配这条命令。如果原因为 `MALFORMED_MESSAGE`，查客户端发出的正文和 `.proto` 定义是否一致。
 3. **以后增加一条新协议要动哪些位置？** 例如预留的时间查询 `1003` 属于 10 组。先约定请求、成功和失败的含义，在 `proto_10.proto` 定义正文，重新生成编解码代码，在 `network_handler:handle/3` 增加 `1003` 路由，在 `network.erl` 实现对应业务函数，同步客户端并补测试。只有增加全新分组时，才需要在 `group/1` 登记新的处理模块。
 
-当前可以用合成账号完成首次登录自动建角、绑定角色进程、查询、接管、登出和会话失效通知。**下一步是断线恢复。** 详见[实施计划](implementation-plan.md)。
+当前可以用合成账号完成首次登录自动建角、绑定角色进程、查询、接管、登出、会话失效通知和断线恢复。**下一步是阶段联调与验收。** 详见[实施计划](implementation-plan.md)。

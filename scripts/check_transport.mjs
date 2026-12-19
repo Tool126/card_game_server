@@ -89,6 +89,13 @@ async function checkClient(id, data, closeCode) {
     expected.writeBigUInt64LE(id, 6);
     expected[18] = secure ? 10 : 9; // AUTH_UNAVAILABLE or WSS_REQUIRED
     assert.deepEqual(Buffer.from((await result)[0].data), expected);
+    const resume = Buffer.from(login);
+    resume.writeUInt16LE(1103, 4);
+    expected[15] = 0xcf;
+    expected[18] = secure ? 16 : 9; // INVALID_RESUME_TOKEN or WSS_REQUIRED
+    const resumeResult = once(socket, "message");
+    socket.send(resume);
+    assert.deepEqual(Buffer.from((await resumeResult)[0].data), expected);
     // The retired registration command must never create a role.
     const registration = Buffer.from(login);
     registration.writeUInt16LE(1106, 4);

@@ -8,8 +8,8 @@
 handle(1101, Request, State) ->
     Ticket = maps:get(ticket, Request, <<>>),
     case session:login(Ticket, State) of
-        {ok, RoleId, NewState} ->
-            {reply, #{role_id => RoleId}, NewState};
+        {ok, RoleId, Token, NewState} ->
+            {reply, #{role_id => RoleId, resume_token => Token}, NewState};
         {error, Code} ->
             {error, Code}
     end;
@@ -17,6 +17,14 @@ handle(1102, #{}, State) ->
     case session:logout(State) of
         {ok, NewState} ->
             {reply, #{}, NewState};
+        {error, Code} ->
+            {error, Code}
+    end;
+handle(1103, Request, State) ->
+    Token = maps:get(resume_token, Request, <<>>),
+    case session:resume(Token, State) of
+        {ok, RoleId, NewToken, NewState} ->
+            {reply, #{role_id => RoleId, resume_token => NewToken}, NewState};
         {error, Code} ->
             {error, Code}
     end;

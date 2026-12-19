@@ -56,5 +56,13 @@ push_and_close(Ref, Cmd, Reason, Close, State) ->
             {[], State}
     end.
 
+%% 网络中断、空闲超时交给管理器的 DOWN 处理，确保原连接已退出再开放恢复。
+%% 主动关闭、协议错误和结果不确定的关闭则先发撤权消息，与 DOWN 保持顺序。
+terminate(timeout, _Req, _State) ->
+    ok;
+terminate({error, Reason}, _Req, _State)
+        when Reason =:= closed; Reason =:= econnreset; Reason =:= etimedout;
+             Reason =:= timeout; Reason =:= enotconn; Reason =:= epipe ->
+    ok;
 terminate(_Reason, _Req, State) ->
     session:disconnect(State).

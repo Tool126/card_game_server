@@ -12,10 +12,12 @@ enum ErrorCode {
   UNKNOWN_MODULE = 6;         // 未知功能模块
   INVALID_STATE = 7;          // 当前连接状态不允许执行命令
   INVALID_TICKET = 8;         // 登录凭据无效
-  WSS_REQUIRED = 9;           // 登录需要 WSS
+  WSS_REQUIRED = 9;           // 登录和恢复需要 WSS
   AUTH_UNAVAILABLE = 10;      // 认证服务不可用
   SESSION_UNAVAILABLE = 11;   // 会话操作结果不确定，需要重新连接
   INTERNAL_ERROR = 12;        // 服务端返回了不符合约定的错误码
   reserved 13, 14;            // 原注册相关错误码
   ROLE_UNAVAILABLE = 15;      // 角色服务暂不可用
+  INVALID_RESUME_TOKEN = 16;  // 恢复凭据无效，需要重新登录
+  SESSION_ACTIVE = 17;        // 原连接仍在线，稍后重试
 }

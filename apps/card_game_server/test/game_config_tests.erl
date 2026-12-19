@@ -40,7 +40,7 @@ check_config(Settings, Check) ->
 
 session_default_test() ->
     check_config([], fun(Result) ->
-        ?assertMatch({ok, #{session_lifetime_ms := 86400000}}, Result)
+        ?assertMatch({ok, #{session_lifetime_ms := 86400000, session_resume_window_ms := 60000}}, Result)
     end).
 
 config_bounds_test_() ->
@@ -52,6 +52,7 @@ config_bounds_test_() ->
     end)) || {Key, Min, Max} <- [
         {websocket_idle_timeout, 1000, 86400000},
         {session_lifetime_ms, 1000, 16#FFFFFFFF},
+        {session_resume_window_ms, 1000, 16#FFFFFFFF},
         {websocket_max_message_size, 529, 16777216}
     ], {Value, Valid} <- [{Min-1, false}, {Min, true}, {Max, true},
         {Max+1, false}, {1, false}, {Min * 1.0, false}]].

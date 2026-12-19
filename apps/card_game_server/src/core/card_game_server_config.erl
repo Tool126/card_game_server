@@ -12,6 +12,7 @@ load() ->
         {listen_port, fun valid_port/1},
         {websocket_idle_timeout, fun valid_idle_timeout/1},
         {session_lifetime_ms, fun valid_session_lifetime/1},
+        {session_resume_window_ms, fun valid_session_lifetime/1},
         {websocket_max_message_size, fun valid_message_size/1}
     ],
     load_options(Options, #{}).

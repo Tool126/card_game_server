@@ -8,6 +8,7 @@
     {applications, [
         kernel,
         stdlib,
+        crypto,
         ssl,
         ranch,
         cowboy
@@ -23,6 +24,8 @@
         {websocket_idle_timeout, 60000},
         %% 登录成功后会话最多保留 24 小时，心跳不续期
         {session_lifetime_ms, 86400000},
+        %% 意外断线后最多等待 60 秒，不能超过原会话截止时间
+        {session_resume_window_ms, 60000},
         %% 单条游戏消息最大 64 KiB
         {websocket_max_message_size, 65536}
     ]},

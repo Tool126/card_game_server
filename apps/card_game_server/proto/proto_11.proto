@@ -12,6 +12,7 @@ message Proto_1101 {
     reserved 1;
     reserved "result";
     uint64 role_id = 2;  // 角色 ID，由服务端确定
+    bytes resume_token = 3; // 断线恢复凭据
   }
 }
 
@@ -22,6 +23,18 @@ message Proto_1102 {
   message Response {
     reserved 1;
     reserved "result";
+  }
+}
+
+// 1103 断线恢复，仅新 WSS 连接可用
+message Proto_1103 {
+  message Request {
+    bytes resume_token = 1;
+  }
+
+  message Response {
+    uint64 role_id = 2;
+    bytes resume_token = 3; // 立即替换旧凭据
   }
 }
 

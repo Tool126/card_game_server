@@ -1,6 +1,6 @@
 # 阶段 3 执行计划 · 从连接到玩家会话
 
-**批次 1～8 已实现，下一步是[批次 9 断线恢复](#批次-9-断线恢复)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
+**批次 1～9 已实现，下一步是[批次 10 阶段联调与验收](#批次-10-阶段联调与验收)。** 本阶段从 `6484d19` 起步，对应[总计划](implementation-plan.md#后续批次)的“会话与角色进程”。单服只使用 `role_id` 标识玩家。新老玩家都发一次 `1101`，服务端验证 ticket 后检查角色，缺失时自动初始化。客户端无需注册、选角或单独进服。当前协议定义见[编号表](protocol.md#2-怎样给功能分配编号)。
 
 ### 已完成的可靠性修复
 
@@ -49,7 +49,7 @@
 | `server_core/src/websocket_handler.erl` 的 `routing/3`、`do_call/5` | 根据映射选择连接处理或角色进程处理 | 保留职责划分。连接内只做轻量处理，角色操作交给玩家进程，跨进程调用设超时 |
 | `server/src/pp/pp_login.erl` 的 `10000` 和 `handle_enter/3` | 登录时取角色列表，进服前检查角色归属。在线时可切换连接 | 1101 验证通过后自动初始化缺失的角色记录。客户端无需选角或单独进服 |
 | 同文件的 `role_switch` 相关逻辑和 `server/src/mod/role/role_online_mgr.erl` 的 `join/1`、`leave/1` | 切换连接时调整在线登记并通知旧连接 | 单节点先由一个管理进程串行更新绑定，明确交接生效点 |
-| `server/src/mod/role/role.erl` 的 `handle_info(disconnect, ...)` | 断线后启动 60000 毫秒定时器 | 建议沿用 60 秒宽限期。定时消息携带会话代次和计时引用，恢复后迟到的消息无效 |
+| `server/src/mod/role/role.erl` 的 `handle_info(disconnect, ...)` | 断线后启动 60000 毫秒定时器 | 默认沿用 60 秒宽限期。定时消息携带会话代次和计时引用，恢复后迟到的消息无效 |
 
 ## 3. 状态、进程和协议约定
 
@@ -78,10 +78,12 @@ card_game_server_sup
 新连接 connected ──1101 登录──▶ authenticated，首次建角并绑定角色进程
    authenticated ──1102 登出──▶ connected，释放绑定与角色进程
    authenticated ──到期或角色退出──▶ 撤权，尽力推送 1104 后关闭连接
-意外断开 ──▶ 原连接进程结束，session_mgr 立即清理绑定与角色进程
+意外断开 ──▶ 原连接进程结束，session_mgr 撤权并将会话转为 detached
+   detached ──新 WSS 连接 1103 恢复──▶ authenticated，复用角色进程，轮换凭据
+   detached ──窗口或会话到期──▶ 释放角色进程，清除凭据摘要
 ~~~
 
-批次 6～8 仍然在断线时立即清理。批次 9 才引入待恢复状态 `detached`，它属于服务端保留的会话。原连接进程此时已经退出。心跳沿用 Unix 秒回包，内部超时比较使用单调时钟。
+批次 9 引入待恢复状态 `detached`，它属于服务端保留的会话。原连接进程此时已经退出。心跳沿用 Unix 秒回包，内部超时比较使用单调时钟。
 
 ### 新命令的最小合同
 
@@ -90,21 +92,21 @@ card_game_server_sup
 | Cmd | 操作与允许状态 | 关键请求 → 成功结果 | 进度 |
 | --- | --- | --- | --- |
 | 1001 | 所有存活连接 | 空 → server_time | 已实现 |
-| 1101 | 登录，仅 connected | ticket → role_id，确认角色记录并建立会话 | 批次 2、4 |
+| 1101 | 登录，仅 connected | ticket → role_id、恢复凭据，确认角色记录并建立会话 | 批次 2、4、9 |
 | 1102 | 登出，authenticated | 空 → 成功，连接退回 connected | 批次 2 |
 | 1105 | 重复登录通知，仅服务端 | Push，原因 REPLACED，旧连接随后关闭 | 批次 3 |
 | 2001 | 查询自己，仅有效的 authenticated 连接 | 空 → role_id、name、level、exp、created_at | 已实现，批次 7 |
 | 1104 | 会话失效，仅服务端 | Push，EXPIRED 或 ROLE_DOWN | 已实现，批次 8 |
-| 1103 | 恢复，仅新建的 connected WSS 连接 | 恢复凭据 → role_id、新恢复凭据 | 计划批次 9 |
+| 1103 | 恢复，仅新建的 connected WSS 连接 | 恢复凭据 → role_id、新恢复凭据 | 已实现，批次 9 |
 
 - 包头、方向、解码异常仍走 1002。已在 [common.proto](../apps/card_game_server/proto/common.proto) 的 0～6 后追加 `INVALID_STATE = 7`，用于请求所处阶段非法。未知功能、错误方向和损坏正文仍按原顺序判断。组内 handler 按完整 Cmd 选择业务函数。由 `session:login/2`、`session:logout/1` 等业务入口检查允许阶段，缺失身份时拒绝执行。
-- 成功回原 Cmd，Response 只携带成功数据。当前登录只返回 `role_id`，登出返回空正文。批次 9 计划为登录成功响应追加恢复凭据。认证失败、角色服务不可用和恢复失败等业务错误均通过 `1002` 返回原 Cmd 和公共错误码。认证错误码为 `INVALID_TICKET = 8`、`WSS_REQUIRED = 9` 和 `AUTH_UNAVAILABLE = 10`。失败不得携带会话凭据。请求和响应沿用原非零 RequestId，推送使用 0。RequestId 只关联一次收发。
+- 成功回原 Cmd，Response 只携带成功数据。登录与恢复成功都返回 `role_id` 和 `resume_token`，登出返回空正文。认证失败、角色服务不可用和恢复失败等业务错误均通过 `1002` 返回原 Cmd 和公共错误码。认证错误码为 `INVALID_TICKET = 8`、`WSS_REQUIRED = 9` 和 `AUTH_UNAVAILABLE = 10`。失败不得携带会话凭据。请求和响应沿用原非零 RequestId，推送使用 0。RequestId 只关联一次收发。
 - 推送由 `protocol_codec` 定位 `Proto_<Cmd>.Push`，`protocol` 复用既有包头编码，`websocket_info/2` 调用 `session:matches_binding/2` 核对绑定，匹配时将推送和关闭指令交给 Cowboy。关闭前尽量通知旧客户端，通知丢失也必须完成撤权。客户端收到断开后需能自行重新认证。
-- 认证仅使用本地受控 WSS 测试环境和合成凭据。测试替身放在测试范围内，通过测试启动入口注入，发行包不允许用任意角色 ID 登录，缺少验证器时明确拒绝认证。WS 保留心跳回归，拒绝登录。恢复令牌建议使用 32 字节密码学随机数，服务端保存摘要，成功恢复后立即轮换。禁止在 URL、日志和失败回包中暴露凭据。参考 [OWASP 会话管理建议](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)。
+- 认证仅使用本地受控 WSS 测试环境和合成凭据。测试替身放在测试范围内，通过测试启动入口注入，发行包不允许用任意角色 ID 登录，缺少验证器时明确拒绝认证。WS 保留心跳回归，拒绝登录。恢复凭据使用 32 字节密码学随机数，管理器只保存 SHA-256 摘要，成功恢复后立即轮换。禁止在 URL、日志和失败回包中暴露凭据。参考 [OWASP 会话管理建议](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)。
 
 ## 4. 分批实施与验收
 
-批次 1～8 记录已完成的工作。批次 9～10 按顺序实施，每批同步测试、协议样例和相关文档。批次 10 通过后进入阶段 4。
+批次 1～9 已完成，测试、协议样例和相关文档已同步。批次 10 通过后进入阶段 4。
 
 ### 批次 1 连接状态与校验入口
 
@@ -146,12 +148,12 @@ card_game_server_sup
     → role_mgr:ensure_role(RoleId)    缺失才初始化记录
     → role_sup:start_for_login(RoleId) 启动或找到同一角色的进程
     → session_mgr 与 role 确认归属    RoleId、ConnPid、BindingRef、RolePid
-    → 连接进入 authenticated          回复 1101(role_id)
+    → 连接进入 authenticated          回复 1101(role_id, resume_token)
 ~~~
 
 1. **准备角色**。[session](../apps/card_game_server/src/mod/session/session.erl) 组织登录流程。沿用 `role_sup` 按角色 ID 查重的能力，区分本次新启动的 PID 与 `already_started` 返回的 PID。两种情况都要确认角色仍能响应且属于该 ID。登录路径保留新进程的启动定时器，确认绑定后才取消。未绑定的新进程到期自行退出。已有角色在失败时保持原状。
 2. **确认归属**。[session_mgr](../apps/card_game_server/src/mod/session/session_mgr.erl) 按 `RoleId` 串行决定谁持有会话，分别监控连接与角色。每次成功绑定使用新的 `BindingRef`。角色进程处理客户端操作时核对调用方 PID 和引用。连接保存当前 `role_pid` 和引用，登出时一起清除。加载角色和等待启动放在管理器回调之外，避免一个角色拖住其他登录。
-3. **接管与失败**。沿用登记的提交与取消机制。提交前确认连接、角色和请求期限，取消成功则旧绑定继续有效。`session_mgr:bind/2` 在连接进程内调用 `role:attach/4`。角色进程串行处理绑定与查询，通过 `session_mgr:claim/4` 提交登记。角色确认新绑定、旧连接失权后才给新连接回成功。旧连接由现有 `1105` 通知关闭。若提交后无法确认结果，撤销不确定的绑定，沿用 `SESSION_UNAVAILABLE` 和关闭码 `1011`，要求重新登录。
+3. **接管与失败**。沿用登记的提交与取消机制。提交前确认连接、角色和请求期限，取消成功则旧绑定继续有效。`session_mgr:bind/2` 在连接进程内调用 `role:attach/5`。角色进程串行处理绑定与查询，通过 `session_mgr:claim/5` 提交登记。角色确认新绑定、旧连接失权后才给新连接回成功。旧连接由现有 `1105` 通知关闭。若提交后无法确认结果，撤销不确定的绑定，沿用 `SESSION_UNAVAILABLE` 和关闭码 `1011`，要求重新登录。
 4. **清理**。登出、断线和角色退出按下表处理。清理前同时核对本次绑定和目标进程，尤其要防止旧清理请求停掉已被新连接复用的同一 PID。失败时只回收本次启动且仍无人持有的进程，保留已初始化的记录。所有跨进程等待设上限，禁止两端相互同步等待。
 
 | 事件 | 会话和角色进程 | 客户端结果 |
@@ -159,7 +161,7 @@ card_game_server_sup
 | 角色启动失败或提交前角色不可用 | 撤销本次准备，保留原会话 | `1002 / ROLE_UNAVAILABLE`，可重试 |
 | B 成功接管 A | 同一角色 PID，换连接与绑定引用，忽略 A 迟到的登出、断开和 `DOWN` | A 收到 `1105` 后关闭，B 登录成功 |
 | 主动 `1102` | 撤权并回收角色进程，内存记录保留 | 连接回到 `connected`，可再次登录 |
-| 连接异常退出 | 批次 6～8 立即释放对应绑定和角色进程 | 重新连接后走 `1101` |
+| 连接异常退出 | 批次 9 起撤权并限时保留已确认的会话和角色进程 | 重新连接后走 `1103` 或 `1101` |
 | 角色进程异常退出 | 只撤销对应会话，清掉监控，其他角色继续运行 | 关闭匹配连接，批次 8 起关闭前尽力推送 `1104` |
 
 **验收**用 `session_tests`、`session_mgr_tests` 和 `role_tests` 覆盖并发首次登录、接管、启动超时、绑定取消、提交后超时、连接在启动确认后退出、旧停止请求迟到和角色崩溃。用 Common Test 观察真实监督树中的 PID 与绑定数。两个客户端争用 101 时最多一个有效持有者，角色 102 仍可正常登录、登出。
@@ -182,10 +184,10 @@ card_game_server_sup
 
 ### 批次 9 断线恢复
 
-1. 保留 `1101.Response` 的 `role_id = 2` 和原保留字段，建议追加字段 3 传递恢复凭据。新增 `1103.Request` 和 `Response`。仅允许新 WSS 连接在 `connected` 状态请求恢复，成功后发放新凭据。旧客户端仍可用 ticket 走 `1101`。
-2. 仅意外断线转入 `detached`，撤销旧连接操作权，保留角色进程。建议从管理器确认断线起计 60 秒，以恢复窗口和会话绝对期限中较早者为准。主动登出、顶号、结果不确定而关闭、角色退出和到期均不保留原恢复资格。
+1. 保留 `1101.Response` 的 `role_id = 2` 和原保留字段，追加字段 3 传递恢复凭据。新增 `1103.Request` 和 `Response`。仅允许新 WSS 连接在 `connected` 状态请求恢复，成功后发放新凭据。旧客户端仍可用 ticket 走 `1101`。
+2. 仅意外断线转入 `detached`，撤销旧连接操作权，保留角色进程。从管理器确认断线起计时，`session_resume_window_ms` 默认 60000 毫秒，以恢复窗口和会话绝对期限中较早者为准。主动登出、顶号、结果不确定而关闭、角色退出和到期均不保留原恢复资格。
 3. 管理器串行核对凭据摘要、状态、期限和角色存活情况。成功恢复更换连接、绑定引用和凭据，复用原角色 PID，保留绝对截止时间。旧连接尚未清理时允许稍后重试。窗口内重新走 `1101` 成功也会使原凭据失效。
-4. 截止点及之后拒绝恢复，回收待恢复会话与角色进程。无效或已消费的凭据不能创建角色。恢复回包丢失时，客户端重新走 `1101`。实现前在协议表中区分可重试与须重新登录的错误，沿用 `1002`。
+4. 截止点及之后拒绝恢复，回收待恢复会话与角色进程。无效或已消费的凭据不能创建角色。恢复回包丢失时，客户端重新走 `1101`。错误沿用 `1002`，详见[客户端处理流程](protocol.md#断线恢复的客户端流程)。
 
 **验收**并发恢复只成功一次，恢复前后连接 PID 不同、角色 PID 相同。补发旧断开通知和超时消息后，新连接仍能查询。测试恢复与重新登录交错、恰好到期、旧凭据重用、WS 请求恢复和节点重启。按截止时间和引用驱动测试，无需实际等待 60 秒。
 
@@ -220,6 +222,6 @@ rebar3 as prod release
 scripts/test_transport.sh
 ~~~
 
-专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103 仍预留，1106 已移除，两者返回 `UNKNOWN_COMMAND`。客户端以非零请求编号发送 1104、1105 返回 `INVALID_DIRECTION`。
+专项验收入口包括[角色数据](../apps/card_game_server/test/role_mgr_tests.erl)、[角色进程](../apps/card_game_server/test/role_tests.erl)、[会话业务](../apps/card_game_server/test/session_tests.erl)、[会话管理器](../apps/card_game_server/test/session_mgr_tests.erl)和 [WSS 集成测试](../apps/card_game_server/test/session_SUITE.erl)。目前 12 组未注册，1201 返回 `UNKNOWN_MODULE`。20 组已接入，2001 的成功与错误包见[协议样例](protocol.md#20-组的角色查询)。1103 已支持断线恢复，1106 已移除并返回 `UNKNOWN_COMMAND`。客户端以非零请求编号发送 1104、1105 返回 `INVALID_DIRECTION`。
 
 每批保留上一个验证通过的构建。若会话串号、角色重复或旧凭据可重用，停止推进，回退到上一批配套的服务端和测试客户端，清空本次隔离测试环境中的临时会话，重新执行回归。尚未引入数据库迁移。若进入阶段 4，先用同一套契约测试验证 MySQL 版本，再单独验收并发建角、事务失败、重启读取和写入结果不确定时的重试。
